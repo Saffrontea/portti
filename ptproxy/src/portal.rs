@@ -576,7 +576,7 @@ async fn api_session(
                     Some((_, u)) => u.name.clone(),
                 }
             };
-            auth.install_session(channel, &c.sub, c.exp, "exchange");
+            auth.install_session(channel, &c, "exchange");
             json_resp(
                 StatusCode::OK,
                 serde_json::json!({"user": name, "level": "user", "channel": kind, "expires_in": c.exp.saturating_sub(now_unix())}),

@@ -285,6 +285,9 @@ pub struct Access {
     /// Groups the client's ClientHello carried key shares for (GREASE left
     /// out); known wherever ptproxy reads the ClientHello, inspected or not.
     pub key_shares: Option<Vec<u16>>,
+    /// The access token behind Basic credentials on this connection (shown to
+    /// the broker with private app dials). Never written to the record.
+    pub cred_token: Option<std::sync::Arc<str>>,
     /// Whether that ClientHello named a server (SNI); None where none was read.
     /// Without one, transparent TLS/QUIC to inspect gets a leaf for the IP.
     pub sni: Option<bool>,

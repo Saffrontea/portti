@@ -7,6 +7,7 @@
 //! gets 407 (CLI tools can still answer that with credentials).
 
 use base64::Engine;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use tokio::io::AsyncWriteExt;
@@ -144,6 +145,7 @@ pub async fn serve(client: &mut TcpStream, ctx: &Arc<Ctx>, log: &mut Access) -> 
     // refused like a wrong password.
     let mut unauth_inspect = false;
     let origin_org = pol.origin_of(&log.client).org;
+    let mut cred_token = None;
     let who: policy::Who = match req.header("proxy-authorization").map(parse_basic) {
         Some(Some((name, token))) => {
             let found = match &ctx.auth {
@@ -159,9 +161,11 @@ pub async fn serve(client: &mut TcpStream, ctx: &Arc<Ctx>, log: &mut Access) -> 
                     )
                     .await
                 {
-                    Ok(sub) => pol
-                        .user_by_id(&sub)
-                        .filter(|(o, _)| origin_org.is_none_or(|x| x.id == o.id)),
+                    Ok((sub, tok)) => {
+                        cred_token = Some(tok);
+                        pol.user_by_id(&sub)
+                            .filter(|(o, _)| origin_org.is_none_or(|x| x.id == o.id))
+                    }
                     Err(AuthError::Unavailable(e)) => {
                         log.sent(
                             reply(
@@ -183,6 +187,7 @@ pub async fn serve(client: &mut TcpStream, ctx: &Arc<Ctx>, log: &mut Access) -> 
             match found {
                 Some((o, u)) => {
                     log.cred_user = true;
+                    log.cred_token = cred_token.map(std::sync::Arc::from);
                     let w = policy::Who {
                         org: Some(o),
                         user: Some(u),
@@ -366,7 +371,10 @@ pub async fn serve(client: &mut TcpStream, ctx: &Arc<Ctx>, log: &mut Access) -> 
             .await;
     }
 
-    let mut upstream = match ctx.connect(&log.org, &host, port).await {
+    let mut upstream = match ctx
+        .connect(Some(client.as_raw_fd()), log, &host, port)
+        .await
+    {
         Ok(s) => s,
         Err((status, msg)) => {
             log.sent(

@@ -29,7 +29,8 @@ of no org is decided by the top level. Go `ptctl/internal/policy` (`org.go`) ⇄
   and gateway key `ptgw:/usr/local/etc/ptagent/wg-<org id>.key`), in the org's FIB. The org's FIB holds its
   tunnel net, its connectors' routes and a default route out; FIB 0 (ptproxy, unbound) holds every org's
   tunnel net and no org's private routes. Orgs in different FIBs may use the same private addresses; orgs
-  in the same FIB may not (validated). ptproxy's broker dials an org's inspect app with `SO_SETFIB`. pf:
+  in the same FIB may not (validated). ptproxy's broker dials an org's inspect app with `SO_SETFIB`,
+  for a client it has proven to be the org's itself (see private-access.md), never on the worker's word. pf:
   per-org rules on the org's own interface and sources (anchors `portti/tun`, `portti/pa`, `portti/fw`; labels
   `ptfw:<org>/<rule>`, `ptpa:<org>/<app>`, `pttun:<org>/...`, `-` = top level). DNS views per device, so
   two orgs' `wiki.corp` are two names.

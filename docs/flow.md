@@ -154,7 +154,7 @@ subgraph ZP["ptproxy process model"]
   direction TB
   ROOT["root: open TLS dir → fork signer;<br/>open /dev/pf, bind 3128 / 3129 / udp 443 / portal 443,<br/>open policy dir, load CA certs"]
   SIGNER["signer (uid ptsign, no ptrace/core, cap_enter)<br/>only holder of the gateway CA key<br/>builds + signs leaves: one name/IP, no wildcard,<br/>≤ 7 d, registered leaf key only; logs leaf_issued"]
-  BROKER["broker (uid ptproxy)<br/>resolve + connect, socket back via SCM_RIGHTS<br/>floor: ports 80/443, public addresses only<br/>+ services.json routes (ptauth, ptorg)<br/>+ private inspect apps (own read of policy) with SO_SETFIB(org)"]
+  BROKER["broker (uid ptproxy)<br/>resolve + connect, socket back via SCM_RIGHTS<br/>floor: ports 80/443, public addresses only<br/>+ services.json routes (ptauth, ptorg)<br/>+ private inspect apps (own read of policy) with SO_SETFIB(org)<br/>org + person proven by the broker: client socket<br/>(accepted on a listener) + ptauth token it verifies"]
   WORKER["worker (uid ptproxy, cap_enter)<br/>middleware stack built before cap_enter<br/>all request handling"]
   WATCH["watchers: policy (2 s, openat) → reload tries first, then swap<br/>catdb current.json (heap if fits 2×budget=physmem/16, else mmap)<br/>CA status from the signer every 10 s"]
   ROOT -->|"fork"| SIGNER

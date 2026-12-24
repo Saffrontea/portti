@@ -800,6 +800,40 @@ impl Policy {
         }
     }
 
+    /// Who a connection from `ip` is, on what can be proven about it: where
+    /// it comes from (device, connector, site) and, optionally, a verified
+    /// access token's subject and channel. A token counts when its user is of
+    /// the origin's org (or the origin has none) and it is bound either to
+    /// the origin's channel, held by the device's owner (a portal session),
+    /// or to `ip:<ip>` (Basic proxy credentials on this connection). Else
+    /// the device's owner, else nobody. The worker decides with it
+    /// (`Ctx::identity`), and the broker again, from the client socket it is
+    /// handed and the token it verifies itself (broker.rs).
+    pub fn who_proven(&self, ip: &str, token: Option<(&str, &str)>) -> Who<'_> {
+        let og = self.origin_of(ip);
+        if let Some((sub, chn)) = token {
+            if let Some((o, u)) = self.user_by_id(sub) {
+                let same_org = og.org.is_none_or(|x| x.id == o.id);
+                let session = og.channel(ip).as_deref() == Some(chn)
+                    && og.device.is_none_or(|d| d.user == u.name);
+                let basic = chn == format!("ip:{ip}");
+                if same_org && (session || basic) {
+                    return Who {
+                        org: Some(o),
+                        user: Some(u),
+                        level: Some(Level::User),
+                    };
+                }
+            }
+        }
+        let user = og.org.zip(og.device).and_then(|(o, d)| o.user(&d.user));
+        Who {
+            org: og.org,
+            user,
+            level: user.map(|_| Level::Device),
+        }
+    }
+
     /// The channel of a connector at tunnel address `ip` (only for its own
     /// configuration; never an identity for policy).
     pub fn connector_channel(&self, ip: &str) -> Option<String> {

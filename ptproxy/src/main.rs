@@ -135,13 +135,25 @@ impl Ctx {
 
     /// Upstream connection via the broker (the worker cannot connect itself),
     /// for a connection of `org` (id, "" = none).
+    ///
+    /// The broker decides itself who the connection is (and so which org's
+    /// private apps it may reach): `client` is the client's socket, shown to
+    /// it, plus the access token behind the record's identity, if any (Basic
+    /// credentials on this connection, else a portal session on its channel).
     pub async fn connect(
         &self,
-        org: &str,
+        client: Option<std::os::fd::RawFd>,
+        log: &Access,
         host: &str,
         port: u16,
     ) -> Result<TcpStream, (u16, String)> {
-        self.broker.connect(org, host, port).await
+        let token = log.cred_token.as_deref().map(str::to_string).or_else(|| {
+            let ch = self.policy().origin_of(&log.client).channel(&log.client)?;
+            self.auth.as_ref()?.session_token(&ch)
+        });
+        self.broker
+            .connect(client, token.as_deref(), host, port)
+            .await
     }
 
     /// Who a connection without credentials is, from where it comes from:
@@ -153,28 +165,11 @@ impl Ctx {
     /// (`User`); a device alone is `Device`. A session never carries a user
     /// of another org than the origin's, nor anyone but a device's owner.
     pub fn identity<'p>(&self, pol: &'p Policy, ip: &str) -> policy::Who<'p> {
-        let og = pol.origin_of(ip);
-        if let Some(ch) = og.channel(ip) {
-            if let Some(sub) = self.auth.as_ref().and_then(|a| a.session_user(&ch)) {
-                if let Some((o, u)) = pol.user_by_id(&sub) {
-                    let same_org = og.org.is_none_or(|x| x.id == o.id);
-                    let owner = og.device.is_none_or(|d| d.user == u.name);
-                    if same_org && owner {
-                        return policy::Who {
-                            org: Some(o),
-                            user: Some(u),
-                            level: Some(policy::Level::User),
-                        };
-                    }
-                }
-            }
-        }
-        let user = og.org.zip(og.device).and_then(|(o, d)| o.user(&d.user));
-        policy::Who {
-            org: og.org,
-            user,
-            level: user.map(|_| policy::Level::Device),
-        }
+        let ch = pol.origin_of(ip).channel(ip);
+        let sub = ch
+            .as_deref()
+            .and_then(|c| self.auth.as_ref().and_then(|a| a.session_user(c)));
+        pol.who_proven(ip, sub.as_deref().zip(ch.as_deref()))
     }
 
     /// Remember that this client hit a rule needing a person, so its agent
@@ -508,6 +503,14 @@ fn main() {
         die("--portal-listen needs an auth entry in --services".into());
     }
     let (udp_sockets, udp_rcvbuf) = udp_budget();
+    // what the broker needs to decide private app dials itself: the auth
+    // route and token (to verify tokens) and the client listeners
+    let broker_auth = auth_cfg
+        .as_ref()
+        .map(|c| (c.route.clone(), c.token.clone()));
+    let client_listeners: Vec<SocketAddr> = std::iter::once(args.listen)
+        .chain(args.transparent)
+        .collect();
     let (worker_sock, broker_sock) =
         broker::socketpair().unwrap_or_else(|e| die(format!("socketpair: {e}")));
 
@@ -553,6 +556,8 @@ fn main() {
                 signer_pid,
                 services.routes,
                 args.policy.clone(),
+                broker::AuthKeys::new(broker_auth),
+                client_listeners,
                 args.transparent_quic,
                 udp_rcvbuf,
             )
@@ -609,6 +614,8 @@ fn run_broker(
     signer_pid: libc::pid_t,
     routes: broker::Routes,
     policy: String,
+    keys: broker::AuthKeys,
+    client_listeners: Vec<SocketAddr>,
     quic_local: Option<std::net::SocketAddrV4>,
     udp_rcvbuf: Option<u64>,
 ) -> ! {
@@ -658,6 +665,8 @@ fn run_broker(
         sock,
         routes,
         broker::PolicyApps::new(policy),
+        keys,
+        client_listeners,
         quic_local,
         udp_rcvbuf,
     );

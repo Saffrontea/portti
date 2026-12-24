@@ -11,8 +11,16 @@
 //! file itself (re-read when it changes), so the sandboxed worker cannot
 //! widen what may be dialed; an app name dials the app's own address, no
 //! DNS. Apps belong to orgs and orgs may use the same private addresses in
-//! their own routing tables: the worker says which org a dial is for, and
-//! the broker dials that org's app in that org's FIB (SO_SETFIB).
+//! their own routing tables; the broker dials an org's app in that org's
+//! FIB (SO_SETFIB). Which org (and person) a dial is for is never the
+//! worker's word: the worker hands over the client's socket (accepted on a
+//! proxy listener: TCP, local address one of them, so not a socket the
+//! broker made itself) and, for an identity from a login, the ptauth access
+//! token; the broker takes the client address from the socket, verifies the
+//! token with ptauth's keys (fetched over its auth route) and its channel,
+//! decides who that is from the policy (`Policy::who_proven`) and checks the
+//! app's access list itself. A worker taken over can still act as a client
+//! connected through it, never as a client of another org that is not.
 //!
 //! Internal services are reached through *routes* (see services.rs): the
 //! worker names a route, never an address; the broker resolves the route's
@@ -27,7 +35,8 @@
 //! broker only makes it from that one address and towards a non-public one.
 //!
 //! request:  id u64 LE | kind u8 | port u16 LE | text (utf-8)
-//!           kind 0 TCP dial, text = "<org id> <host>" ("-" = no org) · 1 route dial, text = route name
+//!           kind 0 TCP dial, text = "<host>" or "<host> <access token>", the client's socket attached
+//!             (SCM_RIGHTS; none: public addresses only) · 1 route dial, text = route name
 //!           kind 2 UDP dial, text = host · 3 UDP reply socket, text = client ip:port (port field 0)
 //! response: id u64 LE | status u16 LE (0 = ok, fd attached) | message (utf-8)
 
@@ -44,14 +53,8 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
-use crate::apps::{private_target, PrivateApp};
+use crate::apps::private_target;
 
-/// An org's apps, as the broker needs them: where to dial them.
-struct OrgApps {
-    id: String,
-    fib: u32,
-    apps: Vec<PrivateApp>,
-}
 use crate::event;
 use crate::services::Route;
 
@@ -63,7 +66,7 @@ pub struct PolicyApps {
 
 struct AppsCache {
     mtime: Option<std::time::SystemTime>, // of the file the apps were read from
-    apps: Arc<Vec<OrgApps>>,
+    policy: Option<Arc<crate::policy::Policy>>,
     error: Option<String>, // the last failure reported (once until it changes)
 }
 
@@ -73,7 +76,7 @@ impl PolicyApps {
             path: path.into(),
             cache: Mutex::new(AppsCache {
                 mtime: None,
-                apps: Arc::new(Vec::new()),
+                policy: None,
                 error: None,
             }),
         }
@@ -82,7 +85,7 @@ impl PolicyApps {
     /// The apps of the file as it is now. A file that cannot be read or
     /// parsed keeps the apps read last (none at first: no private app is
     /// reachable), and says so once per distinct failure.
-    fn current(&self) -> Arc<Vec<OrgApps>> {
+    fn current(&self) -> Option<Arc<crate::policy::Policy>> {
         let mut c = self.cache.lock().unwrap();
         let read = std::fs::metadata(&self.path)
             .and_then(|m| m.modified())
@@ -99,18 +102,10 @@ impl PolicyApps {
             Ok(None) => {}
             Ok(Some((mtime, p))) => {
                 c.mtime = Some(mtime);
-                c.apps = Arc::new(
-                    p.orgs
-                        .into_iter()
-                        .map(|o| OrgApps {
-                            id: o.id,
-                            fib: o.fib,
-                            apps: o.private_apps,
-                        })
-                        .collect(),
-                );
+                let orgs = p.orgs.len();
+                c.policy = Some(Arc::new(p));
                 if c.error.take().is_some() {
-                    event("broker_policy_readable", json!({"orgs": c.apps.len()}));
+                    event("broker_policy_readable", json!({"orgs": orgs}));
                 }
             }
             Err(e) => {
@@ -128,14 +123,41 @@ impl PolicyApps {
                 }
             }
         }
-        c.apps.clone()
+        c.policy.clone()
     }
 
-    /// The address (and FIB) to dial for `org`'s app at host:port, if it is one.
-    pub fn target(&self, org: &str, host: &str, port: u16) -> Option<(std::net::Ipv4Addr, u32)> {
-        let all = self.current();
-        let o = all.iter().find(|o| o.id == org)?;
-        private_target(&o.apps, host, port).map(|ip| (ip, o.fib))
+    /// The app at host:port for a client at `ip` (and `proven`: a verified
+    /// token's subject and channel), decided here: who that is, from the
+    /// policy; whether the app lets them in (its access list, level). Ok(None):
+    /// not a private app (dialed like any public host); Err: one they may not
+    /// reach; Ok(Some): the address and FIB to dial.
+    pub fn target(
+        &self,
+        ip: &str,
+        proven: Option<(&str, &str)>,
+        host: &str,
+        port: u16,
+    ) -> Result<Option<(std::net::Ipv4Addr, u32)>, DialError> {
+        let Some(pol) = self.current() else {
+            return Ok(None);
+        };
+        let who = pol.who_proven(ip, proven);
+        let Some(d) = pol.evaluate_app(who.org, host, "tcp", port, who.user) else {
+            return Ok(None);
+        };
+        if d.action != crate::policy::Action::Allow || d.unmet(who.level) {
+            return Err((
+                403,
+                format!(
+                    "broker: {host}:{port} is a private app {} may not reach (rule {})",
+                    who.org
+                        .map_or("traffic of no org".to_string(), |o| format!("org {}", o.id)),
+                    d.rule
+                ),
+            ));
+        }
+        let Some(o) = who.org else { return Ok(None) };
+        Ok(private_target(&o.private_apps, host, port).map(|a| (a, o.fib)))
     }
 }
 
@@ -162,12 +184,117 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 pub const ALLOWED_PORTS: &[u16] = &[80, 443];
 pub const UDP_PORTS: &[u16] = &[443];
-const MAX_MSG: usize = 512;
+/// A dial request may carry an access token (a few hundred bytes).
+const MAX_MSG: usize = 4096;
 
 pub type DialError = (u16, String);
 
-/// The org field of a dial request for a connection of no org.
-const NO_ORG: &str = "-";
+/// ptauth's token keys, as the broker fetches them over the auth route:
+/// it checks the worker's tokens with its own copy.
+pub struct AuthKeys {
+    /// (route, gateway API token) from the services file; None: no logins,
+    /// so no token is ever accepted
+    auth: Option<(String, String)>,
+    cache: Mutex<(KeyMap, Option<std::time::Instant>)>,
+}
+
+type KeyMap = HashMap<String, openssl::pkey::PKey<openssl::pkey::Public>>;
+
+/// An unknown key id makes the broker refetch, at most this often.
+const KEYS_MIN_GAP: Duration = Duration::from_secs(30);
+
+impl AuthKeys {
+    pub fn new(auth: Option<(String, String)>) -> AuthKeys {
+        AuthKeys {
+            auth,
+            cache: Mutex::new((HashMap::new(), None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with(keys: HashMap<String, openssl::pkey::PKey<openssl::pkey::Public>>) -> AuthKeys {
+        AuthKeys {
+            auth: None,
+            cache: Mutex::new((keys, Some(std::time::Instant::now()))),
+        }
+    }
+
+    /// Signature, type, issuer, expiry (crate::auth::verify_token). The
+    /// channel binding is checked against the client by `who_proven`.
+    fn verify(&self, routes: &Routes, token: &str) -> Result<crate::auth::Claims, String> {
+        let kid = crate::auth::token_kid(token)?;
+        let mut c = self.cache.lock().unwrap();
+        if !c.0.contains_key(&kid) && c.1.is_none_or(|t| t.elapsed() >= KEYS_MIN_GAP) {
+            if let Some((route, tok)) = &self.auth {
+                c.1 = Some(std::time::Instant::now());
+                match fetch_keys(routes, route, tok) {
+                    Ok(k) => c.0 = k,
+                    Err(e) => event("broker_auth_keys_unavailable", json!({"error": e})),
+                }
+            }
+        }
+        let pk = c.0.get(&kid).ok_or(format!("token: unknown kid {kid}"))?;
+        crate::auth::verify_token(token, pk, crate::auth::now_unix())
+    }
+}
+
+fn fetch_keys(
+    routes: &Routes,
+    route: &str,
+    token: &str,
+) -> Result<HashMap<String, openssl::pkey::PKey<openssl::pkey::Public>>, String> {
+    use std::io::{Read, Write};
+    let mut s = dial_route(routes, route).map_err(|(_, m)| m)?;
+    s.set_read_timeout(Some(DIAL_TIMEOUT)).ok();
+    s.set_write_timeout(Some(DIAL_TIMEOUT)).ok();
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    s.write_all(crate::auth::route_head("GET", "/v1/keys", route, &auth, 0).as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    (&mut s)
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    let (status, v) = crate::auth::parse_response(&buf)?;
+    if status != 200 {
+        return Err(format!("keys: HTTP {status}"));
+    }
+    crate::auth::keys_from_jwks(&v)
+}
+
+/// The client address of a socket the worker shows: only one accepted on a
+/// proxy listener counts (TCP, local address one of `listeners`), never one
+/// the broker made (dials, routes, UDP reply sockets), whose peer the
+/// worker chose.
+fn client_peer(fd: OwnedFd, listeners: &[SocketAddr]) -> Option<String> {
+    let mut ty: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt on an fd we own, with a valid int out buffer.
+    let r = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            &mut ty as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if r != 0 || ty != libc::SOCK_STREAM {
+        return None;
+    }
+    let s = TcpStream::from(fd);
+    let local = s.local_addr().ok()?;
+    let on_listener = listeners
+        .iter()
+        .any(|l| l.port() == local.port() && (l.ip().is_unspecified() || l.ip() == local.ip()));
+    if !on_listener {
+        return None;
+    }
+    match s.peer_addr().ok()? {
+        SocketAddr::V4(a) => Some(a.ip().to_string()),
+        SocketAddr::V6(_) => None,
+    }
+}
 
 // ---------- seqpacket + SCM_RIGHTS ----------
 
@@ -379,17 +506,55 @@ fn public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, DialError> {
     Ok(public)
 }
 
-fn dial(apps: &PolicyApps, text: &str, port: u16) -> Result<TcpStream, DialError> {
+/// A TCP dial for the worker: the client (its socket) and token decide
+/// which private app it may reach, if any; anything else is a public dial.
+fn dial(
+    apps: &PolicyApps,
+    keys: &AuthKeys,
+    routes: &Routes,
+    listeners: &[SocketAddr],
+    client: Option<OwnedFd>,
+    text: &str,
+    port: u16,
+) -> Result<TcpStream, DialError> {
+    let (host, token) = match text.split_once(' ') {
+        Some((h, t)) => (h, Some(t)),
+        None => (text, None),
+    };
+    let peer = client.and_then(|fd| client_peer(fd, listeners));
+    let claims = match (&peer, token) {
+        (Some(_), Some(t)) => match keys.verify(routes, t) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                event("broker_token_refused", json!({"error": e}));
+                None
+            }
+        },
+        _ => None,
+    };
+    let proven = claims
+        .as_ref()
+        .map(|c| (c.sub.as_str(), c.cnf.chn.as_str()));
+    dial_as(apps, peer.as_deref(), proven, host, port)
+}
+
+/// `peer`: the client address the broker found itself; `proven`: a token's
+/// subject and channel it verified itself.
+fn dial_as(
+    apps: &PolicyApps,
+    peer: Option<&str>,
+    proven: Option<(&str, &str)>,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, DialError> {
     if !ALLOWED_PORTS.contains(&port) {
         return Err((403, format!("broker: port {port} not allowed")));
     }
-    let Some((org, host)) = text.split_once(' ') else {
-        return Err((400, "broker: dial request without an org".into()));
+    let target = match peer {
+        Some(ip) => apps.target(ip, proven, host, port)?,
+        None => None,
     };
-    if let Some((ip, fib)) = (org != NO_ORG)
-        .then(|| apps.target(org, host, port))
-        .flatten()
-    {
+    if let Some((ip, fib)) = target {
         let a = SocketAddr::new(ip.into(), port);
         if fib == 0 {
             return connect_any(host, port, vec![a]);
@@ -627,20 +792,27 @@ fn connect_any(host: &str, port: u16, addrs: Vec<SocketAddr>) -> Result<TcpStrea
 /// Serve the worker until it goes away. Each request is dialed on its own thread.
 /// `udp_rcvbuf` is set on every UDP socket handed out: the worker's socket
 /// budget (main.rs, udp_budget) assumes exactly that receive buffer.
+/// `listeners`: the proxy listeners (explicit, transparent): a client
+/// socket shown with a dial must be one accepted on them.
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     sock: OwnedFd,
     routes: Routes,
     apps: PolicyApps,
+    keys: AuthKeys,
+    listeners: Vec<SocketAddr>,
     quic_local: Option<SocketAddrV4>,
     udp_rcvbuf: Option<u64>,
 ) -> io::Result<()> {
     let routes = Arc::new(routes);
     let apps = Arc::new(apps);
+    let keys = Arc::new(keys);
+    let listeners = Arc::new(listeners);
     let sock = Arc::new(sock);
     let send_lock = Arc::new(Mutex::new(()));
     let mut buf = [0u8; MAX_MSG];
     loop {
-        let (n, _) = recv_msg(sock.as_raw_fd(), &mut buf)?;
+        let (n, passed) = recv_msg(sock.as_raw_fd(), &mut buf)?;
         if n == 0 {
             return Ok(()); // worker exited
         }
@@ -648,15 +820,19 @@ pub fn serve(
             event("broker_bad_request", json!({}));
             continue;
         };
-        let (sock, send_lock, routes, apps) = (
+        let (sock, send_lock, routes, apps, keys, listeners) = (
             sock.clone(),
             send_lock.clone(),
             routes.clone(),
             apps.clone(),
+            keys.clone(),
+            listeners.clone(),
         );
         std::thread::spawn(move || {
             let res: Result<OwnedFd, DialError> = match kind {
-                Kind::Tcp => dial(&apps, &host, port).map(OwnedFd::from),
+                Kind::Tcp => {
+                    dial(&apps, &keys, &routes, &listeners, passed, &host, port).map(OwnedFd::from)
+                }
                 Kind::Route => dial_route(&routes, &host).map(OwnedFd::from),
                 Kind::Udp => dial_udp(&host, port).and_then(|fd| sized(fd, udp_rcvbuf)),
                 Kind::UdpReply => udp_reply(quic_local, &host).and_then(|fd| sized(fd, udp_rcvbuf)),
@@ -794,28 +970,33 @@ impl Client {
         }))
     }
 
-    /// `org`: the org the connection belongs to ("" = none): its private
-    /// apps may be dialed (in its FIB), nobody else's.
+    /// `client`: the client's socket, `token`: the access token behind its
+    /// identity, if any; the broker decides from them (not from us) which
+    /// private apps may be dialed. No socket: public addresses only.
     pub async fn connect(
         &self,
-        org: &str,
+        client: Option<RawFd>,
+        token: Option<&str>,
         host: &str,
         port: u16,
     ) -> Result<tokio::net::TcpStream, DialError> {
-        let text = format!("{} {host}", if org.is_empty() { NO_ORG } else { org });
-        tcp(self.request(Kind::Tcp, &text, port).await?)
+        let text = match token {
+            Some(t) => format!("{host} {t}"),
+            None => host.to_string(),
+        };
+        tcp(self.request(Kind::Tcp, &text, port, client).await?)
     }
 
     /// Connect to an internal service through a route defined in the services file.
     pub async fn route(&self, name: &str) -> Result<tokio::net::TcpStream, DialError> {
-        tcp(self.request(Kind::Route, name, 0).await?)
+        tcp(self.request(Kind::Route, name, 0, None).await?)
     }
 
     /// A UDP socket connected to `host:port` (QUIC towards the origin).
     pub async fn udp(&self, host: &str, port: u16) -> Result<Udp, DialError> {
         let permit = self.udp.permit()?;
         Ok(Udp {
-            sock: udp(self.request(Kind::Udp, host, port).await?)?,
+            sock: udp(self.request(Kind::Udp, host, port, None).await?)?,
             _permit: Some(permit),
         })
     }
@@ -824,7 +1005,9 @@ impl Client {
     pub async fn udp_reply(&self, client: SocketAddrV4) -> Result<Udp, DialError> {
         let permit = self.udp.permit()?;
         Ok(Udp {
-            sock: udp(self.request(Kind::UdpReply, &client.to_string(), 0).await?)?,
+            sock: udp(self
+                .request(Kind::UdpReply, &client.to_string(), 0, None)
+                .await?)?,
             _permit: Some(permit),
         })
     }
@@ -834,7 +1017,13 @@ impl Client {
         self.udp.sem.available_permits()
     }
 
-    async fn request(&self, kind: Kind, host: &str, port: u16) -> Result<OwnedFd, DialError> {
+    async fn request(
+        &self,
+        kind: Kind,
+        host: &str,
+        port: u16,
+        pass: Option<RawFd>,
+    ) -> Result<OwnedFd, DialError> {
         if host.len() > MAX_MSG - 11 {
             return Err((400, "host name too long".into()));
         }
@@ -844,7 +1033,7 @@ impl Client {
         if let Err(e) = send_msg(
             self.sock.as_raw_fd(),
             &encode_req(id, kind, port, host),
-            None,
+            pass,
         ) {
             self.pending.lock().unwrap().remove(&id);
             return Err((502, format!("broker: {e}")));
@@ -939,8 +1128,14 @@ mod tests {
     #[test]
     fn broker_floor() {
         let none = PolicyApps::new("/nonexistent");
-        assert_eq!(dial(&none, "- example.com", 22).unwrap_err().0, 403);
-        assert_eq!(dial(&none, "- 127.0.0.1", 443).unwrap_err().0, 403);
+        assert_eq!(
+            dial_as(&none, None, None, "example.com", 22).unwrap_err().0,
+            403
+        );
+        assert_eq!(
+            dial_as(&none, None, None, "127.0.0.1", 443).unwrap_err().0,
+            403
+        );
     }
 
     #[test]
@@ -1136,107 +1331,163 @@ mod tests {
         assert_eq!(dial_route(&rt, "other").unwrap_err().0, 403);
         // but the same address as a client dial is still refused
         assert_eq!(
-            dial(&PolicyApps::new("/nonexistent"), "- localhost", port)
-                .unwrap_err()
-                .0,
+            dial_as(
+                &PolicyApps::new("/nonexistent"),
+                None,
+                None,
+                "localhost",
+                port
+            )
+            .unwrap_err()
+            .0,
             403
         );
     }
 
+    const TWO_ORGS: &str = r#"{"default":"allow","identity":{"ip_bound":true},"orgs":[
+      {"id":"oaa","name":"A","fib":0,"users":[{"id":"u-alice","name":"alice"},{"id":"u-carol","name":"carol"}],
+       "devices":[{"ip":"127.0.0.1","user":"carol"}],
+       "sites":[{"name":"lab","sources":["127.0.1.0/24"]}],
+       "private_apps":[{"name":"wiki","hosts":["wiki.corp"],"addrs":["127.0.0.2/32"],"ports":[80],"connector":"dc1","mode":"inspect"},
+                       {"name":"db","hosts":["db.corp"],"addrs":["127.0.0.4/32"],"ports":[80],"connector":"dc1","mode":"inspect","users":["alice"]}]},
+      {"id":"obb","name":"B","fib":0,"users":[{"id":"u-bob","name":"bob"}],
+       "sites":[{"name":"hq","sources":["192.0.2.0/24"]}],"private_apps":[]}]}"#;
+
+    /// Which org's app a dial reaches is decided from the client address
+    /// and a proven token, never from what the worker says; the app's
+    /// access list is checked here too. 502 = tried (nothing listens on
+    /// 127.0.0.2/4), 403 = refused.
     #[test]
-    fn private_apps_from_the_policy_file() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let _ = l; // nothing listens on 127.0.0.2:80; the point is what may be *tried*
+    fn private_apps_by_proven_identity() {
         let dir = std::env::temp_dir().join(format!("ptproxy-broker-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("policy.json");
-        std::fs::write(
-            &path,
-            r#"{"default":"allow","orgs":[
-              {"id":"oaa","name":"A","fib":0,"private_apps":[{"name":"wiki","hosts":["wiki.corp"],"addrs":["127.0.0.2/32"],"ports":[80],"connector":"dc1","mode":"inspect"}]},
-              {"id":"obb","name":"B","fib":0,"private_apps":[]}]}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, TWO_ORGS).unwrap();
         let apps = PolicyApps::new(&path);
+        let code = |peer: Option<&str>, proven: Option<(&str, &str)>, host: &str| match dial_as(
+            &apps, peer, proven, host, 80,
+        ) {
+            Ok(_) => 200,
+            Err((c, _)) => c,
+        };
+        // a client of org A (carol's device): A's app is tried
+        assert_eq!(code(Some("127.0.0.1"), None, "wiki.corp"), 502);
         assert_eq!(
-            apps.target("oaa", "wiki.corp", 80),
-            Some(("127.0.0.2".parse().unwrap(), 0))
+            apps.target("127.0.0.1", None, "wiki.corp", 80),
+            Ok(Some(("127.0.0.2".parse().unwrap(), 0)))
+        );
+        // a client of org B, or of no org, or none shown: never A's app
+        // by name: not A's app for B (dialed as a public name, which does not resolve)
+        assert_eq!(
+            apps.target("192.0.2.7", None, "wiki.corp", 80),
+            Ok(None),
+            "org B"
         );
         assert_eq!(
-            apps.target("obb", "wiki.corp", 80),
-            None,
-            "another org's app"
-        );
-        // a private address that is the org's app is tried (connection refused = 502), others refused by the floor (403)
-        assert_eq!(dial(&apps, "oaa wiki.corp", 80).unwrap_err().0, 502);
-        assert_eq!(dial(&apps, "oaa 127.0.0.3", 80).unwrap_err().0, 403);
-        assert_eq!(
-            dial(&apps, "obb 127.0.0.2", 80).unwrap_err().0,
+            code(Some("192.0.2.7"), None, "127.0.0.2"),
             403,
-            "not obb's app"
+            "org B, by address"
         );
+        assert_eq!(code(Some("10.9.9.9"), None, "127.0.0.2"), 403, "no org");
         assert_eq!(
-            dial(&apps, "- 127.0.0.2", 80).unwrap_err().0,
+            code(None, None, "127.0.0.2"),
             403,
-            "no org: no apps"
+            "no client shown: the floor"
+        );
+        // a token proves a person: alice (org A) over her connection's ip channel
+        assert_eq!(
+            code(
+                Some("10.9.9.9"),
+                Some(("u-alice", "ip:10.9.9.9")),
+                "wiki.corp"
+            ),
+            502
+        );
+        // ... only bound to this client: another client's token is no proof
+        assert_eq!(
+            code(
+                Some("10.9.9.9"),
+                Some(("u-alice", "ip:10.9.9.8")),
+                "127.0.0.2"
+            ),
+            403
+        );
+        // ... and never across orgs: bob's token from org A's site
+        assert_eq!(
+            code(
+                Some("127.0.0.1"),
+                Some(("u-bob", "ip:127.0.0.1")),
+                "wiki.corp"
+            ),
+            502,
+            "still A's site"
         );
         assert_eq!(
-            dial(&apps, "127.0.0.2", 80).unwrap_err().0,
-            400,
-            "the org field is required"
+            code(
+                Some("192.0.2.7"),
+                Some(("u-alice", "ip:192.0.2.7")),
+                "127.0.0.2"
+            ),
+            403,
+            "alice from B's site"
+        );
+        // apps need a person: a site of A is A's, but nobody
+        assert_eq!(
+            code(Some("127.0.1.5"), None, "wiki.corp"),
+            403,
+            "a site is no person"
+        );
+        // the access list: db is alice's only
+        assert_eq!(
+            code(Some("127.0.0.1"), None, "db.corp"),
+            403,
+            "carol, the device's owner"
+        );
+        assert_eq!(
+            code(
+                Some("127.0.0.1"),
+                Some(("u-alice", "ip:127.0.0.1")),
+                "db.corp"
+            ),
+            502,
+            "alice"
         );
         // the policy changes: the app is gone, so is the exception
         std::thread::sleep(std::time::Duration::from_millis(1100)); // mtime granularity
-        std::fs::write(
-            &path,
-            r#"{"default":"allow","orgs":[{"id":"oaa","name":"A"}]}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, r#"{"default":"allow","identity":{"ip_bound":true},"orgs":[{"id":"oaa","name":"A","users":[{"id":"u-carol","name":"carol"}],"devices":[{"ip":"127.0.0.1","user":"carol"}]}]}"#).unwrap();
         assert_eq!(
-            dial(&apps, "oaa wiki.corp", 80).unwrap_err().0,
-            502,
-            "unresolvable name now, not the app"
+            code(Some("127.0.0.1"), None, "127.0.0.2"),
+            403,
+            "not an app now"
         );
-        assert_eq!(apps.target("oaa", "wiki.corp", 80), None);
-        // unreadable (gone, a directory it cannot search, garbage): the apps read last stay
+        // unreadable (gone, garbage): the policy read last stays
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        std::fs::write(&path, r#"{"default":"allow","orgs":[{"id":"oaa","name":"A","fib":0,"private_apps":[{"name":"wiki","hosts":["wiki.corp"],"addrs":["127.0.0.2/32"],"ports":[80],"connector":"dc1","mode":"inspect"}]}]}"#).unwrap();
-        assert!(apps.target("oaa", "wiki.corp", 80).is_some());
+        std::fs::write(&path, TWO_ORGS).unwrap();
+        assert_eq!(code(Some("127.0.0.1"), None, "wiki.corp"), 502);
         std::fs::remove_file(&path).unwrap();
-        assert!(
-            apps.target("oaa", "wiki.corp", 80).is_some(),
+        assert_eq!(
+            code(Some("127.0.0.1"), None, "wiki.corp"),
+            502,
             "kept while the file is gone"
         );
-        assert!(
-            apps.cache
-                .lock()
-                .unwrap()
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("policy.json"),
-            "the failure is noted"
-        );
+        assert!(apps
+            .cache
+            .lock()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("policy.json"));
         std::fs::write(&path, "{garbage").unwrap();
-        assert!(
-            apps.target("oaa", "wiki.corp", 80).is_some(),
+        assert_eq!(
+            code(Some("127.0.0.1"), None, "wiki.corp"),
+            502,
             "kept while the file is garbage"
         );
-        std::fs::write(
-            &path,
-            r#"{"default":"allow","orgs":[{"id":"oaa","name":"A"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            apps.target("oaa", "wiki.corp", 80),
-            None,
-            "read again once readable"
-        );
-        assert!(apps.cache.lock().unwrap().error.is_none());
         let fresh = PolicyApps::new(dir.join("missing.json"));
         assert_eq!(
-            fresh.target("oaa", "wiki.corp", 80),
-            None,
+            fresh.target("127.0.0.1", None, "wiki.corp", 80),
+            Ok(None),
             "never read: no apps"
         );
         assert!(
@@ -1244,5 +1495,79 @@ mod tests {
             "and it says so"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a socket accepted on a proxy listener shows a client: not one
+    /// the broker dialed (or a UDP reply socket), whose peer the worker chose.
+    #[test]
+    fn client_socket_must_be_accepted_on_a_listener() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let la = l.local_addr().unwrap();
+        let out = TcpStream::connect(la).unwrap();
+        let (accepted, _) = l.accept().unwrap();
+        let own = |s: &TcpStream| OwnedFd::from(s.try_clone().unwrap());
+        assert_eq!(client_peer(own(&accepted), &[la]), Some("127.0.0.1".into()));
+        let any = SocketAddr::new("0.0.0.0".parse().unwrap(), la.port());
+        assert_eq!(
+            client_peer(own(&accepted), &[any]),
+            Some("127.0.0.1".into())
+        );
+        assert_eq!(client_peer(own(&out), &[la]), None, "an outbound socket");
+        assert_eq!(
+            client_peer(own(&accepted), &[]),
+            None,
+            "not a listener of ours"
+        );
+        let u = UdpSocket::bind("127.0.0.1:0").unwrap();
+        u.connect(la).unwrap();
+        assert_eq!(client_peer(OwnedFd::from(u), &[la]), None, "UDP");
+    }
+
+    /// The broker's own token check: signature by a ptauth key it holds,
+    /// access token type, issuer, expiry; the claims carry the channel.
+    #[test]
+    fn tokens_are_verified_by_the_broker() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        use base64::Engine;
+        let k = openssl::pkey::PKey::generate_ed25519().unwrap();
+        let pk = openssl::pkey::PKey::public_key_from_raw_bytes(
+            &k.raw_public_key().unwrap(),
+            openssl::pkey::Id::ED25519,
+        )
+        .unwrap();
+        let mint =
+            |typ: &str, iss: &str, exp: u64, key: &openssl::pkey::PKey<openssl::pkey::Private>| {
+                let h = B64.encode(format!(r#"{{"alg":"EdDSA","kid":"k1","typ":"{typ}"}}"#));
+                let p = B64.encode(format!(
+                    r#"{{"iss":"{iss}","sub":"u-alice","cnf":{{"chn":"ip:10.9.9.9"}},"exp":{exp}}}"#
+                ));
+                let mut sg = openssl::sign::Signer::new_without_digest(key).unwrap();
+                let sig = sg
+                    .sign_oneshot_to_vec(format!("{h}.{p}").as_bytes())
+                    .unwrap();
+                format!("{h}.{p}.{}", B64.encode(sig))
+            };
+        let keys = AuthKeys::with(HashMap::from([("k1".to_string(), pk)]));
+        let rt = Routes::new();
+        let later = crate::auth::now_unix() + 600;
+        let c = keys
+            .verify(&rt, &mint("at+jwt", "ptauth", later, &k))
+            .unwrap();
+        assert_eq!(
+            (c.sub.as_str(), c.cnf.chn.as_str()),
+            ("u-alice", "ip:10.9.9.9")
+        );
+        let other = openssl::pkey::PKey::generate_ed25519().unwrap();
+        for (bad, why) in [
+            (mint("at+jwt", "ptauth", later, &other), "another key"),
+            (
+                mint("portti-id+jwt", "ptauth", later, &k),
+                "not an access token",
+            ),
+            (mint("at+jwt", "elsewhere", later, &k), "issuer"),
+            (mint("at+jwt", "ptauth", 1, &k), "expired"),
+        ] {
+            assert!(keys.verify(&rt, &bad).is_err(), "{why}");
+        }
     }
 }

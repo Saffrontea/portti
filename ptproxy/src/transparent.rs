@@ -10,6 +10,7 @@
 //! blocked address.
 
 use std::net::{SocketAddr, SocketAddrV4};
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use tokio::net::TcpStream;
@@ -339,7 +340,10 @@ async fn serve_tls(
     log.kind = "flow";
     log.flow_open();
     let target = name.unwrap_or_else(|| orig.ip().to_string());
-    let mut upstream = match ctx.connect(&log.org, &target, orig.port()).await {
+    let mut upstream = match ctx
+        .connect(Some(client.as_raw_fd()), log, &target, orig.port())
+        .await
+    {
         Ok(s) => s,
         Err((status, msg)) => {
             log.connect = crate::broker::connect_failure(status, &msg);

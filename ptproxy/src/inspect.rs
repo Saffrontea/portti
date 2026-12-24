@@ -25,6 +25,7 @@ use hyper::client::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::borrow::BorrowMut;
+use std::os::fd::{AsFd, AsRawFd};
 use tokio::net::TcpStream;
 
 use crate::access::{End, Upstream};
@@ -119,6 +120,13 @@ where
     T: BorrowMut<TcpStream> + Unpin + Send,
 {
     log.tls = "inspected";
+    // the client's socket, shown to the broker with private app dials
+    let client_fd = client
+        .borrow()
+        .as_fd()
+        .try_clone_to_owned()
+        .ok()
+        .map(Arc::new);
     let tls = ctx.tls.accept(&host, client).await?;
     log.ktls = tls.ktls();
     log.tls_version = tls.version();
@@ -126,7 +134,7 @@ where
     let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
     log.http = if h2 { "h2" } else { "h1" };
 
-    let conn = Conn::new(host, port, ctx, log.clone(), Scheme::Https, None);
+    let conn = Conn::new(host, port, ctx, log.clone(), Scheme::Https, None, client_fd);
     let c = conn.clone();
     let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
         let c = c.clone();
@@ -151,6 +159,7 @@ where
             .serve_connection(io, svc)
             .await
     };
+    conn.release_client();
     conn.account(log);
     match res {
         Ok(()) => log.client_end = "closed",
@@ -185,7 +194,8 @@ pub async fn serve_plain(
     warn: Option<crate::urlfilter::Pending>,
 ) -> Result<(), String> {
     log.into_conn(); // the request inside is the exchange
-    let conn = Conn::new(host, port, ctx, log.clone(), Scheme::Http, warn);
+    let client_fd = client.as_fd().try_clone_to_owned().ok().map(Arc::new);
+    let conn = Conn::new(host, port, ctx, log.clone(), Scheme::Http, warn, client_fd);
     log.clear_exchange();
     let c = conn.clone();
     let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
@@ -208,6 +218,7 @@ pub async fn serve_plain(
         .keep_alive(false)
         .serve_connection(io, svc)
         .await;
+    conn.release_client();
     conn.account(log);
     match res {
         Ok(()) => log.client_end = "closed",
@@ -446,6 +457,10 @@ pub struct Conn {
     h1_cut: Mutex<std::collections::HashMap<String, H1Cut>>,
     /// Plain HTTP: a warn page the front end decided on.
     warn: Option<crate::urlfilter::Pending>,
+    /// The client's socket (a dup), shown to the broker, which decides from
+    /// it who may reach which private app. None (QUIC, or the client
+    /// connection is over: `release_client`): public dials only.
+    client_fd: Mutex<Option<Arc<std::os::fd::OwnedFd>>>,
 }
 
 /// A continue form is small.
@@ -573,6 +588,12 @@ impl Drop for Unanswered {
 }
 
 impl Conn {
+    /// The client connection is over: let go of its socket (a dup kept here
+    /// would keep it open while anything still holds this Conn).
+    pub fn release_client(&self) {
+        self.client_fd.lock().unwrap().take();
+    }
+
     /// `base`: the connection's record; each request is a record of its own.
     pub fn new(
         host: String,
@@ -581,6 +602,7 @@ impl Conn {
         base: Access,
         scheme: Scheme,
         warn: Option<crate::urlfilter::Pending>,
+        client_fd: Option<Arc<std::os::fd::OwnedFd>>,
     ) -> Arc<Conn> {
         Arc::new(Conn {
             host,
@@ -596,6 +618,7 @@ impl Conn {
             up_ktls: Mutex::new(("", "", None)),
             h1_cut: Mutex::new(std::collections::HashMap::new()),
             warn,
+            client_fd: Mutex::new(client_fd),
         })
     }
 
@@ -1227,9 +1250,16 @@ impl Conn {
             u.emit();
             SendErr::connect(status, msg, Some(u.id.clone()))
         };
+        // held for the call: the dup stays open until the broker has it
+        let client = self.client_fd.lock().unwrap().clone();
         let tcp = match self
             .ctx
-            .connect(&self.base.org, &self.host, self.port)
+            .connect(
+                client.as_ref().map(|f| f.as_raw_fd()),
+                &self.base,
+                &self.host,
+                self.port,
+            )
             .await
         {
             Ok(t) => t,

@@ -41,7 +41,12 @@ visibly, or uses an encrypted UDP relay only if the app explicitly allows one.
   app (`app:<name>`, `:port`, `:anonymous`, `:direct-only`), not by the general rules; a private literal
   that is no app is refused (`private:not-an-app`). The broker reads the apps from the policy file itself
   (re-read on change) and dials a private address only for an inspect app's HTTP(S) port — the
-  sandboxed worker cannot widen that.
+  sandboxed worker cannot widen that. Nor does the worker say whose app it is: it shows the broker the
+  client's socket (one accepted on a proxy listener) and the ptauth access token behind a login, and the
+  broker decides the org and person itself (client address, token verified with ptauth's keys and bound to
+  that client's channel, `Policy::who_proven`) and checks the app's access list again. A worker taken over can
+  act as a client connected through it, never reach another org's app for nobody of that org. QUIC flows
+  show no socket: public dials only.
 - **inspect, L4** (other ports): ptagent compiles anchor `portti/pa` (before ptgw's internal-network
   blocks): pass from the allowed devices' tunnel addresses to the app's addrs/ports (source address kept,
   `ptpa:<name>`); **direct** apps get an explicit `block return … label "ptpa:<name>:direct-only"`, so the

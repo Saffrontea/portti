@@ -61,6 +61,10 @@ pub struct Claims {
     pub exp: u64,
     #[serde(default)]
     pub jti: String,
+    /// The token itself (verified): what the broker is shown to prove who
+    /// a connection is (broker.rs), never logged.
+    #[serde(skip)]
+    pub raw: String,
 }
 
 /// RFC 7800 confirmation: the channel the token may be used over.
@@ -105,6 +109,8 @@ pub struct Granted {
 struct Session {
     user: String,
     exp: u64,
+    /// the access token (for the broker's own check of private app dials)
+    token: String,
 }
 
 pub struct Auth {
@@ -193,6 +199,12 @@ impl Auth {
         (s.exp > now_unix()).then_some(s.user)
     }
 
+    /// The access token of the session on `channel`, if still valid.
+    pub fn session_token(&self, channel: &str) -> Option<String> {
+        let s = self.sessions.lock().unwrap().get(channel).cloned()?;
+        (s.exp > now_unix()).then_some(s.token)
+    }
+
     pub fn session_expiry(&self, channel: &str) -> Option<u64> {
         let s = self.sessions.lock().unwrap().get(channel).cloned()?;
         (s.exp > now_unix()).then_some(s.exp)
@@ -203,12 +215,14 @@ impl Auth {
     }
 
     /// Record a person's session on a channel (after the caller's checks).
-    pub fn install_session(&self, channel: &str, sub: &str, exp: u64, how: &str) {
+    pub fn install_session(&self, channel: &str, c: &Claims, how: &str) {
+        let (sub, exp) = (c.sub.as_str(), c.exp);
         self.sessions.lock().unwrap().insert(
             channel.to_string(),
             Session {
                 user: sub.to_string(),
                 exp,
+                token: c.raw.clone(),
             },
         );
         self.needed.lock().unwrap().remove(channel);
@@ -345,22 +359,7 @@ impl Auth {
         if status != 200 {
             return Err(format!("keys: HTTP {status}"));
         }
-        let mut keys = HashMap::new();
-        for k in v["keys"].as_array().ok_or("keys: no array")? {
-            if k["kty"] != "OKP" || k["crv"] != "Ed25519" {
-                continue;
-            }
-            let (Some(kid), Some(x)) = (k["kid"].as_str(), k["x"].as_str()) else {
-                continue;
-            };
-            let raw = B64URL.decode(x).map_err(|e| format!("key {kid}: {e}"))?;
-            let pk = PKey::public_key_from_raw_bytes(&raw, Id::ED25519)
-                .map_err(|e| format!("key {kid}: {e}"))?;
-            keys.insert(kid.to_string(), pk);
-        }
-        if keys.is_empty() {
-            return Err("keys: none usable".into());
-        }
+        let keys = keys_from_jwks(&v)?;
         let n = keys.len();
         *self.keys.write().unwrap() = keys;
         Ok(n)
@@ -416,7 +415,7 @@ impl Auth {
             .verify(&r.access_token, channel)
             .await
             .map_err(AuthError::Unavailable)?;
-        self.install_session(channel, &c.sub, c.exp, "portal");
+        self.install_session(channel, &c, "portal");
         Ok(Granted {
             user: c.sub,
             expires_unix: c.exp,
@@ -473,20 +472,21 @@ impl Auth {
 
     /// Basic proxy credentials (explicit mode): the "token" method, no session
     /// table entry (the credentials identify this connection only, so they
-    /// need no trusted channel), cached per source until expiry.
+    /// need no trusted channel), cached per source until expiry. The user
+    /// id and the access token (bound to `ip:<ip>`).
     pub async fn basic(
         &self,
         user: &str,
         typed: &str,
         secret: &str,
         ip: &str,
-    ) -> Result<String, AuthError> {
+    ) -> Result<(String, String), AuthError> {
         let channel = format!("ip:{ip}");
         let digest: [u8; 48] = Sha384::digest(format!("{user}:{secret}").as_bytes()).into();
         let key = (ip.to_string(), digest);
         if let Some(s) = self.basic.lock().unwrap().get(&key) {
             if s.exp > now_unix() {
-                return Ok(s.user.clone());
+                return Ok((s.user.clone(), s.token.clone()));
             }
         }
         let body = json!({"method": "token", "user": user, "login": typed, "secret": secret, "channel": channel});
@@ -509,14 +509,36 @@ impl Auth {
             Session {
                 user: c.sub.clone(),
                 exp: c.exp,
+                token: c.raw.clone(),
             },
         );
-        Ok(c.sub)
+        Ok((c.sub, c.raw))
     }
 }
 
+/// ptauth's published keys (JWKS: OKP / Ed25519), by key id.
+pub(crate) fn keys_from_jwks(v: &Value) -> Result<HashMap<String, PKey<Public>>, String> {
+    let mut keys = HashMap::new();
+    for k in v["keys"].as_array().ok_or("keys: no array")? {
+        if k["kty"] != "OKP" || k["crv"] != "Ed25519" {
+            continue;
+        }
+        let (Some(kid), Some(x)) = (k["kid"].as_str(), k["x"].as_str()) else {
+            continue;
+        };
+        let raw = B64URL.decode(x).map_err(|e| format!("key {kid}: {e}"))?;
+        let pk = PKey::public_key_from_raw_bytes(&raw, Id::ED25519)
+            .map_err(|e| format!("key {kid}: {e}"))?;
+        keys.insert(kid.to_string(), pk);
+    }
+    if keys.is_empty() {
+        return Err("keys: none usable".into());
+    }
+    Ok(keys)
+}
+
 /// Key id of an access token (rejects other token types up front).
-fn token_kid(token: &str) -> Result<String, String> {
+pub(crate) fn token_kid(token: &str) -> Result<String, String> {
     let h = token.split('.').next().ok_or("token: malformed")?;
     let h: Header =
         serde_json::from_slice(&B64URL.decode(h).map_err(|_| "token: malformed header")?)
@@ -559,6 +581,8 @@ pub fn verify_token(token: &str, pk: &PKey<Public>, now: u64) -> Result<Claims, 
     if now >= c.exp {
         return Err("token: expired".into());
     }
+    let mut c = c;
+    c.raw = token.to_string();
     Ok(c)
 }
 
@@ -566,7 +590,7 @@ pub fn verify_token(token: &str, pk: &PKey<Public>, now: u64) -> Result<Claims, 
 /// Requests it relays for clients keep the client's.
 pub const USER_AGENT: &str = concat!("ptproxy/", env!("CARGO_PKG_VERSION"), " (portti)");
 
-fn route_head(method: &str, path: &str, route: &str, extra: &str, len: usize) -> String {
+pub(crate) fn route_head(method: &str, path: &str, route: &str, extra: &str, len: usize) -> String {
     format!(
         "{method} {path} HTTP/1.1\r\nHost: {route}\r\nUser-Agent: {USER_AGENT}\r\n{extra}Content-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     )
@@ -636,7 +660,7 @@ fn raw_response(buf: &[u8]) -> Result<RawResponse, String> {
 }
 
 /// Minimal HTTP/1.1 response parser (Content-Length, chunked or to EOF).
-fn parse_response(buf: &[u8]) -> Result<(u16, Value), String> {
+pub(crate) fn parse_response(buf: &[u8]) -> Result<(u16, Value), String> {
     let mut hs = [httparse::EMPTY_HEADER; 32];
     let mut r = httparse::Response::new(&mut hs);
     let n = match r.parse(buf) {

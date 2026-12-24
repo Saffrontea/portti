@@ -265,6 +265,7 @@ pub async fn serve(
                 log.clone(),
                 ptproxy_mw::Scheme::Https,
                 None,
+                None, // no client socket to show the broker: public dials only
             );
             let r = run(qc, &conn).await;
             conn.account(log);
