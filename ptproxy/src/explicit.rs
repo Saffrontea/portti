@@ -412,6 +412,7 @@ async fn connect_inspect(
     let hello = sni::peek_hello(client).await?;
     let ch = sni::parse_record(&hello);
     log.key_shares = ch.as_ref().and_then(|h| h.key_shares.clone());
+    log.sni = ch.as_ref().map(|h| h.server_name.is_some());
     if let Some(name) = ch.and_then(|h| h.server_name) {
         if name != host {
             log.tls = "inspected";

@@ -1873,6 +1873,18 @@ mod tests {
         }
     }
 
+    /// Transparent TLS without SNI is decided under the destination IP: an
+    /// IP in `bypass` is how such a destination is exempted from inspection.
+    #[test]
+    fn tls_mode_by_address() {
+        let p = Policy::parse(
+            r#"{"default":"allow","tls_inspection":{"default":"inspect","bypass":["203.0.113.5"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(p.ruleset.tls_mode("203.0.113.5", &NOCATS), TlsMode::Bypass);
+        assert_eq!(p.ruleset.tls_mode("203.0.113.6", &NOCATS), TlsMode::Inspect);
+    }
+
     #[test]
     fn paths_and_tls_mode() {
         let p = Policy::parse(&in_org(

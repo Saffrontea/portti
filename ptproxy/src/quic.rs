@@ -380,6 +380,7 @@ async fn run(
         pending.push(d);
     };
     log.key_shares = ch.key_shares;
+    log.sni = Some(ch.server_name.is_some());
     let name = ch.server_name;
     let host = name.clone().unwrap_or_else(|| orig.ip().to_string());
     log.host = host.clone();
@@ -412,7 +413,8 @@ async fn run(
         return Ok(());
     }
     let cats = ctx.categories(rules, &host, log);
-    let inspect = name.is_some() && rules.tls_mode(&host, &cats) == TlsMode::Inspect;
+    // without SNI: a leaf for the destination IP, as over TCP (transparent.rs)
+    let inspect = rules.tls_mode(&host, &cats) == TlsMode::Inspect;
     if inspect && !ctx.tls.ready() {
         // policy says inspect: without a CA that is an error, never relayed
         log.action = "block";

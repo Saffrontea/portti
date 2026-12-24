@@ -111,7 +111,11 @@ Policy:
   with `Connection: close` (one request per connection, each one logged).
 - Blocks in inspected TLS get a real 403 page. Bad origin certificate → 502 page
   (`upstream certificate rejected: ...`). `Host` ≠ TLS name → 421. Explicit CONNECT with SNI ≠ CONNECT host →
-  dropped (`rule: sni-mismatch`). Transparent TLS without SNI is never inspected.
+  dropped (`rule: sni-mismatch`). Transparent TLS/QUIC without SNI is inspected with a leaf for the destination IP
+  when policy says inspect (`client.sni: false`): clients connecting by address work and are inspected; one that
+  leaves SNI out but checks a host name fails its handshake with ptproxy (no origin is dialed), and one that does
+  not check gets per-request rules (a `Host` other than the IP is 421). It is never tunnelled for want of a name.
+  An old client that relies on an origin's default certificate: put that IP in `tls_inspection.bypass`.
 - Gateway CA: `ptgw:/usr/local/etc/ptproxy/tls/gateway.pem`, `root:ptsign 0640` (dir `0750`), set by ptagent
   (`-tls-group ptsign`) so only the signer can `openat` it (worker and broker run as `ptproxy`). The worker asks
   the signer every 10 s which CA it signs with; the signer re-reads the bundle on mtime change, and retries

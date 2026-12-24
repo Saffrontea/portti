@@ -106,6 +106,9 @@ authoritative.
                                      //   client tried first (post-quantum or not), inspected or bypassed alike; null when
                                      //   ptproxy did not read a ClientHello (plain HTTP, explicit CONNECT bypass) or it had
                                      //   no key_share (no TLS 1.3)
+    "sni": true,                     // whether that ClientHello named a server; null where none was read. false on
+                                     //   transparent TLS/QUIC to inspect: the leaf was for the destination IP (a client
+                                     //   that left SNI out but checks a name fails its handshake; bypass the IP to exempt it)
     "method": "GET", "host": "storage.googleapis.com", "path": "/…/s5.mp4",
     "request_body": "complete",      // none | complete | partial
     "end": "cancel",                 // see End values

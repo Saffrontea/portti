@@ -243,6 +243,7 @@ async fn serve_tls(
     let hello = sni::peek_hello(client).await?; // stays in the socket
     let ch = sni::parse_record(&hello).unwrap_or_default();
     log.key_shares = ch.key_shares;
+    log.sni = Some(ch.server_name.is_some());
     let name = ch.server_name;
     let host = name.clone().unwrap_or_else(|| orig.ip().to_string());
     log.host = host.clone();
@@ -258,7 +259,13 @@ async fn serve_tls(
     let user = who.user;
     let rules = pol.scope(who.org);
     let cats = ctx.categories(rules, &host, log);
-    let wants_inspect = name.is_some() && rules.tls_mode(&host, &cats) == TlsMode::Inspect;
+    // Without SNI the host is the destination IP: inspected with a leaf for
+    // that IP (clients that connect by address verify it; one that left SNI
+    // out and checks a name fails the handshake here, before any origin is
+    // dialed), never tunnelled for want of a name. tls_inspection.bypass
+    // with the IP exempts an old client that relies on the origin's default
+    // certificate.
+    let wants_inspect = rules.tls_mode(&host, &cats) == TlsMode::Inspect;
     if wants_inspect && !ctx.tls.ready() {
         // policy says inspect: without a CA that is an error, never a tunnel
         log.action = "block";

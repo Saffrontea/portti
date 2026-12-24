@@ -285,6 +285,9 @@ pub struct Access {
     /// Groups the client's ClientHello carried key shares for (GREASE left
     /// out); known wherever ptproxy reads the ClientHello, inspected or not.
     pub key_shares: Option<Vec<u16>>,
+    /// Whether that ClientHello named a server (SNI); None where none was read.
+    /// Without one, transparent TLS/QUIC to inspect gets a leaf for the IP.
+    pub sni: Option<bool>,
     pub upstream_http: &'static str,
     pub upstream_tls_version: &'static str,
     pub upstream_ktls: &'static str,
@@ -477,6 +480,7 @@ impl Access {
                 "user": some_str(&self.user), "user_id": some_str(&self.user_id), "level": some_str(self.level),
                 "proto": some_str(proto), "tls": tls_version(self.tls_version), "ktls": some_str(self.ktls),
                 "group": self.tls_group, "group_name": group_name(self.tls_group), "key_shares": self.key_shares,
+                "sni": self.sni,
                 "method": some_str(&self.method), "host": some_str(&self.host), "path": some_str(&self.path),
                 "request_body": some_str(self.request_body),
                 "end": some_str(self.client_end), "code": self.client_code,
