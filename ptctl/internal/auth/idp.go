@@ -86,19 +86,22 @@ func (s *Service) IdPLogin(ctx context.Context, method, user, typed, secret, sou
 	}
 	now := s.Now()
 	keys := []string{"src:" + source, userKey(user, typed)}
-	if s.throttled(now, keys...) {
+	// the try is reserved before the secret is checked (in-flight tries count)
+	if !s.reserve(now, keys...) {
 		return nil, ErrThrottled
 	}
+	var failed []string
+	defer func() { s.settle(now, keys, failed) }()
 	if !ValidName(user) {
-		s.fail(now, "src:"+source)
+		failed = keys[:1] // the src: key only
 		return nil, ErrDenied
 	}
-	ok, err := b.Authenticate(ctx, user, secret)
+	ok, err := s.authenticate(ctx, b, user, secret)
 	if err != nil {
 		return nil, fmt.Errorf("%s backend: %w", method, err)
 	}
 	if !ok {
-		s.fail(now, keys...)
+		failed = keys
 		return nil, ErrDenied
 	}
 	return s.issueIdP(user, []string{method}, now, now, now.Add(s.IdPSessionTTL))

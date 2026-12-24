@@ -6,9 +6,12 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -410,5 +413,112 @@ func TestThrottleUnknownByTyped(t *testing.T) {
 	}
 	if _, err := svc.IdPLogin(ctx, "password", "alice", "alice", "correct horse", "src-b"); err != nil {
 		t.Errorf("a real user is not: %v", err)
+	}
+}
+
+// slowBackend: a wrong password every time, after a delay (a KDF's worth).
+type slowBackend struct {
+	delay     time.Duration
+	calls     atomic.Int64
+	now, peak atomic.Int64
+}
+
+func (b *slowBackend) Method() string { return "slow" }
+func (b *slowBackend) Authenticate(ctx context.Context, user, secret string) (bool, error) {
+	b.calls.Add(1)
+	n := b.now.Add(1)
+	for p := b.peak.Load(); n > p && !b.peak.CompareAndSwap(p, n); p = b.peak.Load() {
+	}
+	time.Sleep(b.delay)
+	b.now.Add(-1)
+	return false, nil
+}
+
+func newSlowSvc(t *testing.T) (*Service, *slowBackend) {
+	t.Helper()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, k, _ := ed25519.GenerateKey(rand.Reader)
+	b := &slowBackend{delay: 50 * time.Millisecond}
+	return NewService(st, NewSigner(k), b), b
+}
+
+// Tries sent at once are limited like tries sent one by one: the check and
+// the record no longer have a secret check between them, so 200 parallel
+// tries reach the backend failLimit times (before: all 200).
+func TestThrottleHoldsUnderParallelTries(t *testing.T) {
+	ctx := context.Background()
+	for name, try := range map[string]func(s *Service) error{
+		"portal": func(s *Service) error {
+			_, err := s.Login(ctx, "slow", "alice", "", "x", "ip:10.1.0.30", false)
+			return err
+		},
+		"idp": func(s *Service) error {
+			_, err := s.IdPLogin(ctx, "slow", "alice", "", "x", "ip:10.1.0.30")
+			return err
+		},
+		"console": func(s *Service) error {
+			_, err := s.ConsoleLogin(ctx, "slow", "alice", "", "x", "10.0.0.9")
+			return err
+		},
+	} {
+		svc, b := newSlowSvc(t)
+		var wg sync.WaitGroup
+		var throttled, denied atomic.Int64
+		for range 200 {
+			wg.Go(func() {
+				switch err := try(svc); {
+				case errors.Is(err, ErrThrottled):
+					throttled.Add(1)
+				case errors.Is(err, ErrDenied):
+					denied.Add(1)
+				default:
+					t.Errorf("%s: %v", name, err)
+				}
+			})
+		}
+		wg.Wait()
+		if c := b.calls.Load(); c != failLimit || denied.Load() != failLimit || throttled.Load() != 200-failLimit {
+			t.Errorf("%s: %d checks, %d denied, %d throttled; want %d/%d/%d", name, c, denied.Load(), throttled.Load(),
+				failLimit, failLimit, 200-failLimit)
+		}
+		// the reservations are gone; the failures stay
+		if len(svc.inflight) != 0 {
+			t.Errorf("%s: in flight left: %v", name, svc.inflight)
+		}
+		if err := try(svc); !errors.Is(err, ErrThrottled) {
+			t.Errorf("%s: after: %v", name, err)
+		}
+	}
+}
+
+// Secret checks run at most one per CPU at once, whoever asks.
+func TestVerificationsBounded(t *testing.T) {
+	svc, b := newSlowSvc(t)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := range 64 {
+		wg.Go(func() {
+			svc.Login(ctx, "slow", "unknown", fmt.Sprintf("u%d", i), "x", fmt.Sprintf("ip:10.1.%d.%d", i/250, i%250+1), false)
+		})
+	}
+	wg.Wait()
+	if p, c := b.peak.Load(), int64(cap(svc.verify)); p > c || b.calls.Load() != 64 {
+		t.Errorf("peak %d checks at once (limit %d), %d checks", p, c, b.calls.Load())
+	}
+	// a caller that gives up while waiting for a slot gets its error, and
+	// its reservation is released
+	for range cap(svc.verify) {
+		svc.verify <- struct{}{}
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	if _, err := svc.Login(cctx, "slow", "unknown", "late", "x", "ip:10.9.0.1", false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("waiting caller: %v", err)
+	}
+	if len(svc.inflight) != 0 {
+		t.Errorf("in flight left: %v", svc.inflight)
 	}
 }

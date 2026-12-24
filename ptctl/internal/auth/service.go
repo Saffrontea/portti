@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -58,12 +59,19 @@ type Service struct {
 
 	mu    sync.Mutex
 	fails map[string][]time.Time // "chn:<channel>" / "user:<name>" -> failure times
+	// tries being verified now, per key: they count against failLimit, so
+	// parallel tries cannot all pass the check before any failure is noted
+	inflight map[string]int
+	// verify bounds the secret checks running at once (PBKDF2 is CPU work
+	// by design): one per CPU
+	verify chan struct{}
 }
 
 func NewService(st *Store, sg *Signer, backends ...Backend) *Service {
 	s := &Service{Store: st, Signer: sg, AccessTTL: DefaultAccessTTL, RefreshTTL: DefaultRefreshTTL,
 		IDTTL: DefaultIDTTL, IdPSessionTTL: DefaultIdPSessionTTL, ConsoleTTL: DefaultConsoleTTL, ConsoleSessionTTL: DefaultConsoleSessionTTL,
-		Now: time.Now, backends: map[string]Backend{}, subjects: map[string]SubjectVerifier{}, fails: map[string][]time.Time{}}
+		Now: time.Now, backends: map[string]Backend{}, subjects: map[string]SubjectVerifier{}, fails: map[string][]time.Time{},
+		inflight: map[string]int{}, verify: make(chan struct{}, max(1, runtime.NumCPU()))}
 	s.RegisterSubject(NativeIDVerifier{Signer: sg})
 	for _, b := range backends {
 		s.backends[b.Method()] = b
@@ -114,6 +122,53 @@ func ParseChannel(ch string) (string, error) {
 func (s *Service) throttled(now time.Time, keys ...string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.throttledLocked(now, keys...)
+}
+
+// reserve takes one try on every key, or none when any key is at the limit
+// (failures in the window + tries in flight). Every reserve is followed by
+// one settle.
+func (s *Service) reserve(now time.Time, keys ...string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, k := range keys {
+		if s.throttledLocked(now, k) || len(s.fails[k])+s.inflight[k] >= failLimit {
+			return false
+		}
+	}
+	for _, k := range keys {
+		s.inflight[k]++
+	}
+	return true
+}
+
+// settle ends a try reserved on keys, noting a failure on failed (a subset).
+func (s *Service) settle(now time.Time, keys, failed []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, k := range keys {
+		if s.inflight[k]--; s.inflight[k] <= 0 {
+			delete(s.inflight, k)
+		}
+	}
+	for _, k := range failed {
+		s.fails[k] = append(s.fails[k], now)
+	}
+}
+
+// authenticate checks a secret once a verification slot is free (or the
+// request is gone).
+func (s *Service) authenticate(ctx context.Context, b Backend, user, secret string) (bool, error) {
+	select {
+	case s.verify <- struct{}{}:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	defer func() { <-s.verify }()
+	return b.Authenticate(ctx, user, secret)
+}
+
+func (s *Service) throttledLocked(now time.Time, keys ...string) bool {
 	over := false
 	for _, k := range keys {
 		kept := s.fails[k][:0]
@@ -226,19 +281,22 @@ func (s *Service) Login(ctx context.Context, method, user, typed, secret, channe
 	}
 	now := s.Now()
 	keys := []string{"chn:" + ch, userKey(user, typed)}
-	if s.throttled(now, keys...) {
+	// the try is reserved before the secret is checked (in-flight tries count)
+	if !s.reserve(now, keys...) {
 		return nil, ErrThrottled
 	}
+	var failed []string
+	defer func() { s.settle(now, keys, failed) }()
 	if !ValidName(user) {
-		s.fail(now, "chn:"+ch)
+		failed = keys[:1] // the chn: key only
 		return nil, ErrDenied
 	}
-	ok, err = b.Authenticate(ctx, user, secret)
+	ok, err = s.authenticate(ctx, b, user, secret)
 	if err != nil {
 		return nil, fmt.Errorf("%s backend: %w", method, err)
 	}
 	if !ok {
-		s.fail(now, keys...)
+		failed = keys
 		return nil, ErrDenied
 	}
 	return s.issue(user, ch, []string{method}, withRefresh, now, now, now.Add(s.RefreshTTL))

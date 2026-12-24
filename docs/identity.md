@@ -32,7 +32,9 @@ to a bare address by default. ptauth proves *who*; the policy (ptctl) says *what
 - **ptauth** (`ptctl/cmd/ptauth`, `internal/auth`, on ptcp `10.0.0.3:8443`): credential backends behind
   one interface (`password` = PBKDF2-SHA256 600k, `token` = SHA-256), sessions/credentials in
   `ptcp:/var/db/ptauth/store.json` (0600, refresh tokens hashed), signing key `signing.key`.
-  Failed logins throttled per channel and per user (5 / 5 min → 429).
+  Failed logins throttled per channel and per user (5 / 5 min → 429). A try is reserved before its secret is
+  checked (tries in flight count), so parallel tries are held to the same 5; secret checks run at most one per
+  CPU at once.
   Operators see and lift lockouts through ptctl: `GET /api/ptauth/throttles` (key `chn:<channel>` for gateway logins,
   `src:<source>` for IdP and console logins, `user:<id>` or `typed:<name of nobody>`; failures in the window, `blocked`, `until`) and
   `POST /api/ptauth/throttles/clear {keys}` (admin; audited in ptctl, logged by ptauth with who asked).
