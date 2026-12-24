@@ -242,7 +242,7 @@ pub async fn serve(
     log.tls = "inspected";
     log.http = "h3";
     log.tls_version = "TLSv1.3";
-    let tls = ctx.tls.quic_context(&host)?;
+    let tls = ctx.tls.quic_context(&host).await?;
     let mut sc = nbtls_quinn::server_config(tls).map_err(|e| format!("quic server config: {e}"))?;
     sc.migration(false); // one flow = one client address
     let ep = quinn::Endpoint::new_with_abstract_socket(

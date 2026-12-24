@@ -1,4 +1,4 @@
-//! Privilege drop + Capsicum.
+//! Privilege drop + Capsicum (worker and signer).
 //!
 //! The worker enters capability mode: no new files, no connect(2)/bind(2),
 //! no global namespaces. Descriptors it keeps are narrowed further with
@@ -96,6 +96,34 @@ pub fn limit_ioctls(fd: RawFd, cmds: &[libc::c_ulong], what: &str) -> io::Result
         unsafe { libc::cap_ioctls_limit(fd, cmds.as_ptr(), cmds.len()) },
         &format!("cap_ioctls_limit({what})"),
     )
+}
+
+/// For the process that holds a key: nobody may trace it (not even its own
+/// uid: ptrace, procfs, ktrace) and it never dumps core.
+pub fn no_trace() -> io::Result<()> {
+    let mut v: libc::c_int = libc::PROC_TRACE_CTL_DISABLE;
+    // SAFETY: procctl on our own pid with a valid int argument; setrlimit
+    // with a valid struct.
+    unsafe {
+        check(
+            libc::procctl(
+                libc::P_PID,
+                libc::getpid() as libc::id_t,
+                libc::PROC_TRACE_CTL,
+                &mut v as *mut _ as *mut libc::c_void,
+            ),
+            "procctl(PROC_TRACE_CTL)",
+        )?;
+        let zero = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        check(
+            libc::setrlimit(libc::RLIMIT_CORE, &zero),
+            "setrlimit(RLIMIT_CORE)",
+        )?;
+    }
+    Ok(())
 }
 
 pub fn enter() -> io::Result<()> {

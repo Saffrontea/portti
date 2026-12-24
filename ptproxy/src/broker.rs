@@ -192,7 +192,7 @@ pub fn socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
 /// One message is one record: FreeBSD SOCK_SEQPACKET ends a record only at
 /// MSG_EOR (send(2)); without it, messages queued before the peer reads
 /// arrive joined, as on a stream.
-fn send_msg(fd: RawFd, data: &[u8], pass: Option<RawFd>) -> io::Result<()> {
+pub(crate) fn send_msg(fd: RawFd, data: &[u8], pass: Option<RawFd>) -> io::Result<()> {
     let mut cbuf = [0u64; 8]; // aligned control buffer, >= CMSG_SPACE(sizeof(int))
                               // SAFETY: msghdr/iovec/cmsg are filled per sendmsg(2)/cmsg(3); buffers outlive the call.
     unsafe {
@@ -220,7 +220,7 @@ fn send_msg(fd: RawFd, data: &[u8], pass: Option<RawFd>) -> io::Result<()> {
 }
 
 /// Ok((0, None)) means the peer closed.
-fn recv_msg(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
+pub(crate) fn recv_msg(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
     let mut cbuf = [0u64; 8];
     // SAFETY: as in send_msg; received fds are taken into OwnedFd exactly once.
     unsafe {

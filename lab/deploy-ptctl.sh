@@ -48,6 +48,8 @@ svc ptorg ptorg ptorg/ptorg.rc 'ptorg gateway API on' "$r_ptorg" /var/run/ptorg/
 # ptgw's ptorg token: ptagent's, and ptproxy's for the relays (services.json org_token_file)
 token_file ptorg ptorg /var/db/ptorg agent ptgw $J/ptgw/usr/local/etc/ptagent/ptorg.token && r_ptagent=1 r_ptproxy=1
 svc ptorg ptorgweb ptorg/ptorgweb.rc 'ptorgweb on' '' /var/run/ptorgweb/ptorgweb.pid
+# ptagent gives the gateway CA bundle to this account's group (ptproxy's signer)
+jexec ptgw pw usershow ptsign >/dev/null 2>&1 || jexec ptgw pw useradd ptsign -c "portti leaf signer (holds the gateway CA key)" -d /nonexistent -s /usr/sbin/nologin
 svc ptgw ptagent ptgw/ptagent.rc 'ptagent .*: ctl=' $r_ptagent
 svc ptgw ptrelay ptgw/ptrelay.rc ''
 if [ -n "$r_ptproxy" ]; then

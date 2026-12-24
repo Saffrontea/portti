@@ -99,7 +99,7 @@ func main() {
 	wgKeys := flag.String("wg-key-dir", "/usr/local/etc/ptagent", "where the orgs' gateway WireGuard private keys are (wg-<org id>.key, created on first use); empty disables the org tunnels")
 	dnsPath := flag.String("dns-conf", "/var/unbound/conf.d/portti-apps.conf", "resolver config for private app names (local_unbound); empty disables")
 	relayPath := flag.String("relay-table", "/var/run/ptrelay/table.json", "table for ptrelay (policy wireguard.relay); empty disables")
-	tlsGroup := flag.String("tls-group", "ptproxy", "group allowed to read the bundle (ptproxy's sandboxed worker); empty = root only")
+	tlsGroup := flag.String("tls-group", "ptsign", "group allowed to read the bundle (ptproxy's signer, which alone holds the CA key; never the proxy's own group); empty = root only")
 	flag.Parse()
 	httpx.SetProduct("ptagent")
 

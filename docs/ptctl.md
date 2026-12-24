@@ -60,7 +60,7 @@ ptgw pf.conf order: NAT corp → 10.0.0.2 · rdr web → ptproxy · `quick` pass
   The root key never leaves ptcp. Issued certs are kept in `ca/issued/`.
 - Gateway CA: ptagent generates the key inside ptgw and sends only a CSR. ptctl ignores the CSR subject and issues
   `CN=portti Gateway CA <agent-id>`, 30 days, `CA:TRUE, pathlen:0`, EKU serverAuth only.
-- Bundle: `ptgw:/usr/local/etc/ptproxy/tls/gateway.pem` (mode 600) = intermediate + root + key in one file,
+- Bundle: `ptgw:/usr/local/etc/ptproxy/tls/gateway.pem` (`root:ptsign 0640`: ptproxy's signer only) = intermediate + root + key in one file,
   replaced atomically. Checked every 60s; renewed (new key) when < 1/3 lifetime left or the root changed.
 - Client trust ("MDM"): `ssh $LAB_HOST $LAB_SUDO sh /usr/local/jails/containers/build/root/src/lab/trust-portti-root.sh alice` → `/usr/local/share/certs/portti-root.pem` + `certctl rehash`.
 

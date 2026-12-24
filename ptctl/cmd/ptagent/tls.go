@@ -105,8 +105,9 @@ func (a *agent) fetchRoot() (*x509.Certificate, []byte, error) {
 	return c, body, nil
 }
 
-// fixPerms: dir 0750 / file 0640, group = the proxy's group (so the
-// sandboxed worker, running as that group, can openat(2) the bundle).
+// fixPerms: dir 0750 / file 0640, group = the signer's group (ptproxy's
+// signer process, running as that group, openat(2)s the bundle; the proxy's
+// worker and broker run as another account and cannot read the key).
 func (a *agent) fixPerms() error {
 	dirMode, fileMode, gid := os.FileMode(0o700), os.FileMode(0o600), 0
 	if a.bundleGID >= 0 {

@@ -15,11 +15,16 @@
 //!
 //! Process layout (FreeBSD privilege separation):
 //!
-//!   root: open /dev/pf, bind listeners, open the policy and TLS directories
+//!   root: open the TLS directory
+//!    └ fork ── signer (child): drop to --signer-user, no ptrace/core, cap_enter(2);
+//!    │         the only holder of the gateway CA key: builds and signs leaf
+//!    │         certificates for the worker (signer.rs)
+//!   root: open /dev/pf, bind listeners, open the policy directory
 //!    └ fork ── broker (parent): drop to --user; resolve + connect on request,
 //!    │         hand sockets back with SCM_RIGHTS (only ports 80/443, only public IPs)
 //!    └──────── worker (child): drop to --user, narrow fds, cap_enter(2);
-//!              all request handling (incl. TLS inspection) happens here
+//!              all request handling (incl. TLS inspection) happens here;
+//!              it asks the signer for leaves and never sees the CA key
 //!
 //! Every connection yields one JSON line on stdout (`"type":"access"`);
 //! operational events are JSON too (`"type":"event"`).
@@ -43,6 +48,7 @@ mod quic;
 mod quic_inspect;
 mod sandbox;
 mod services;
+mod signer;
 mod sni;
 mod tls;
 mod transparent;
@@ -200,6 +206,7 @@ struct Args {
     pf: String,
     policy: String,
     user: String,
+    signer_user: String,
     tls_dir: String,
     trust_dir: String,
     services: Option<String>,
@@ -217,6 +224,7 @@ fn parse_args() -> Result<Args, String> {
     let mut pf = "/dev/pf".to_string();
     let mut policy = "/usr/local/etc/ptproxy/policy.json".to_string();
     let mut user = "ptproxy".to_string();
+    let mut signer_user = "ptsign".to_string();
     let mut tls_dir = "/usr/local/etc/ptproxy/tls".to_string();
     let mut trust_dir = "/etc/ssl/certs".to_string();
     let mut legs = tls::Legs::default();
@@ -233,6 +241,7 @@ fn parse_args() -> Result<Args, String> {
             "--pf" => pf = val()?,
             "--policy" => policy = val()?,
             "--user" => user = val()?,
+            "--signer-user" => signer_user = val()?,
             "--tls-dir" => tls_dir = val()?,
             "--trust-dir" => trust_dir = val()?,
             "--services" => services = Some(val()?),
@@ -271,6 +280,7 @@ fn parse_args() -> Result<Args, String> {
         pf,
         policy,
         user,
+        signer_user,
         tls_dir,
         trust_dir,
         services,
@@ -330,37 +340,6 @@ fn load_policy(dir: &File, name: &CStr) -> Result<Policy, String> {
         .and_then(|mut f| f.read_to_string(&mut s))
         .map_err(|e| format!("{}: {e}", name.to_string_lossy()))?;
     Policy::parse(&s)
-}
-
-fn load_gateway(dir: &File) -> Result<tls::Gateway, String> {
-    let mut pem = Vec::new();
-    open_at(dir, BUNDLE_NAME)
-        .and_then(|mut f| f.read_to_end(&mut pem))
-        .map_err(|e| format!("gateway.pem: {e}"))?;
-    tls::Gateway::from_bundle(&pem)
-}
-
-/// Returns the error (if any) so callers can avoid repeating the same event.
-fn install_gateway(ctx_tls: &tls::Tls, dir: &File, last_err: Option<&str>) -> Option<String> {
-    match load_gateway(dir) {
-        Ok(gw) => {
-            event(
-                "tls_ca_loaded",
-                json!({"subject": gw.subject, "not_after_unix": gw.not_after_unix()}),
-            );
-            ctx_tls.set_gateway(gw);
-            None
-        }
-        Err(e) => {
-            if last_err != Some(e.as_str()) {
-                event(
-                    "tls_ca_unavailable",
-                    json!({"error": e, "effect": "TLS is tunnelled, not inspected"}),
-                );
-            }
-            Some(e)
-        }
-    }
 }
 
 fn std_listener(addr: SocketAddr) -> std::net::TcpListener {
@@ -464,6 +443,37 @@ fn main() {
         std::process::exit(2);
     });
 
+    // ---- the signer first: before anything else is open, it gets the TLS
+    // directory and its end of a pair, nothing more ----
+    let tls_dir = File::open(&args.tls_dir).ok(); // may not exist until ptagent got a CA
+    let signer_account = (!args.signer_user.is_empty())
+        .then(|| sandbox::lookup_user(&args.signer_user).unwrap_or_else(|e| die(e.to_string())));
+    let account = (!args.user.is_empty())
+        .then(|| sandbox::lookup_user(&args.user).unwrap_or_else(|e| die(e.to_string())));
+    if account.is_some() && signer_account.is_none() {
+        die("--signer-user is required with --user (the CA key must not be readable by the proxy's account)".into());
+    }
+    if let (Some(a), Some(s)) = (&account, &signer_account) {
+        if a.uid == s.uid || a.gid == s.gid {
+            die("--signer-user must not share the uid or group of --user".into());
+        }
+    }
+    let (signer_sock, signer_end) =
+        broker::socketpair().unwrap_or_else(|e| die(format!("socketpair: {e}")));
+    io::stdout().flush().ok();
+    // SAFETY: single-threaded at this point; the child continues with plain code.
+    let signer_pid = match unsafe { libc::fork() } {
+        -1 => die(format!("fork: {}", io::Error::last_os_error())),
+        0 => {
+            drop(signer_sock);
+            run_signer(signer_account, signer_end, tls_dir)
+        }
+        pid => {
+            drop((signer_end, tls_dir));
+            pid
+        }
+    };
+
     // ---- privileged setup: everything that needs root or the filesystem ----
     let p = Path::new(&args.policy);
     let dir_path = p
@@ -477,15 +487,12 @@ fn main() {
     )
     .unwrap_or_else(|e| die(format!("bad --policy: {e}")));
     let dir = File::open(dir_path).unwrap_or_else(|e| die(format!("{}: {e}", dir_path.display())));
-    let tls_dir = File::open(&args.tls_dir).ok(); // may not exist until ptagent got a CA
     let pol = load_policy(&dir, &name).unwrap_or_else(|e| die(e));
     let services = match &args.services {
         Some(p) => services::Services::load(Path::new(p)).unwrap_or_else(|e| die(e)),
         None => services::Services::default(),
     };
     let auth_cfg = services.auth_settings().unwrap_or_else(|e| die(e));
-    let account = (!args.user.is_empty())
-        .then(|| sandbox::lookup_user(&args.user).unwrap_or_else(|e| die(e.to_string())));
     let pf = (args.transparent.is_some() || args.transparent_quic.is_some())
         .then(|| natlook::open(&args.pf).unwrap_or_else(|e| die(format!("{}: {e}", args.pf))));
     let explicit = std_listener(args.listen);
@@ -511,9 +518,9 @@ fn main() {
                 args,
                 account,
                 worker_sock,
+                signer_sock,
                 udp_sockets,
                 dir,
-                tls_dir,
                 name,
                 pol,
                 pf,
@@ -527,8 +534,8 @@ fn main() {
         child => {
             drop((
                 worker_sock,
+                signer_sock,
                 dir,
-                tls_dir,
                 pf,
                 explicit,
                 transparent,
@@ -540,6 +547,7 @@ fn main() {
                 account,
                 broker_sock,
                 child,
+                signer_pid,
                 services.routes,
                 args.policy.clone(),
                 args.transparent_quic,
@@ -549,10 +557,53 @@ fn main() {
     }
 }
 
+/// The signer process (signer.rs): drop to its account, keep only the TLS
+/// directory (read) and the pair with the worker, enter capability mode.
+fn run_signer(account: Option<sandbox::Account>, sock: OwnedFd, dir: Option<File>) -> ! {
+    sandbox::no_trace().unwrap_or_else(|e| die(e.to_string()));
+    if let Some(a) = &account {
+        sandbox::drop_privileges(a).unwrap_or_else(|e| die(e.to_string()));
+    }
+    openssl::init();
+    let mut seed = [0u8; 16];
+    openssl::rand::rand_bytes(&mut seed).unwrap_or_else(|e| die(format!("rand: {e}")));
+    #[cfg(target_os = "freebsd")]
+    {
+        use libc::{CAP_FSTAT, CAP_LOOKUP, CAP_READ, CAP_SEEK, CAP_WRITE};
+        let r = (|| -> io::Result<()> {
+            if let Some(d) = &dir {
+                sandbox::limit(
+                    d.as_raw_fd(),
+                    &[CAP_LOOKUP, CAP_READ, CAP_FSTAT, CAP_SEEK],
+                    "tls dir",
+                )?;
+            }
+            sandbox::limit(sock.as_raw_fd(), &[CAP_READ, CAP_WRITE], "signer socket")?;
+            sandbox::limit(1, &[CAP_WRITE, CAP_FSTAT], "stdout")?;
+            sandbox::limit(2, &[CAP_WRITE, CAP_FSTAT], "stderr")?;
+            sandbox::limit(0, &[CAP_FSTAT], "stdin")?;
+            Ok(())
+        })();
+        r.unwrap_or_else(|e| die(e.to_string()));
+    }
+    sandbox::enter().unwrap_or_else(|e| die(e.to_string()));
+    event(
+        "signer_started",
+        json!({
+            "capability_mode": sandbox::in_capability_mode(),
+            // SAFETY: getuid has no preconditions.
+            "uid": unsafe { libc::getuid() },
+        }),
+    );
+    signer::serve(sock, signer::Server::new(dir))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_broker(
     account: Option<sandbox::Account>,
     sock: OwnedFd,
     worker_pid: libc::pid_t,
+    signer_pid: libc::pid_t,
     routes: broker::Routes,
     policy: String,
     quic_local: Option<std::net::SocketAddrV4>,
@@ -582,6 +633,8 @@ fn run_broker(
             libc::kill(worker_pid, libc::SIGTERM);
             let mut status = 0;
             libc::waitpid(worker_pid, &mut status, 0);
+            libc::kill(signer_pid, libc::SIGTERM); // it also ends with the worker
+            libc::waitpid(signer_pid, &mut status, 0);
         }
         event("stopped", json!({}));
         std::process::exit(0);
@@ -608,6 +661,10 @@ fn run_broker(
     let mut status = 0;
     // SAFETY: reaping our own child.
     unsafe { libc::waitpid(worker_pid, &mut status, 0) };
+    // the signer ends when the worker's end of their pair closes
+    let mut sstatus = 0;
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(signer_pid, &mut sstatus, 0) };
     event(
         "worker_exited",
         json!({"status": status, "broker": r.err().map(|e| e.to_string())}),
@@ -620,9 +677,9 @@ fn worker(
     args: Args,
     account: Option<sandbox::Account>,
     sock: OwnedFd,
+    signer_sock: OwnedFd,
     udp_sockets: u64,
     dir: File,
-    tls_dir: Option<File>,
     name: CString,
     pol: Policy,
     pf: Option<File>,
@@ -638,9 +695,25 @@ fn worker(
     let broker = broker::Client::start(sock, udp_sockets)
         .unwrap_or_else(|e| die(format!("broker client: {e}")));
 
+    let signer =
+        signer::Client::start(signer_sock).unwrap_or_else(|e| die(format!("signer client: {e}")));
+
     // TLS: trust store and RNG must be ready before cap_enter.
-    let (tls, trusted) = tls::Tls::new(Path::new(&args.trust_dir), args.legs, args.upstream_h3)
-        .unwrap_or_else(|e| die(e));
+    let (tls, trusted) = tls::Tls::new(
+        Path::new(&args.trust_dir),
+        args.legs,
+        args.upstream_h3,
+        signer.clone(),
+    )
+    .unwrap_or_else(|e| die(e));
+    // every leaf the signer makes is for this key; then the CA it holds
+    let spki = tls.leaf_spki().unwrap_or_else(|e| die(e));
+    signer
+        .register_key(&spki)
+        .unwrap_or_else(|e| die(format!("signer: {e}")));
+    if let Ok(ca) = signer.status_blocking() {
+        tls.set_ca(ca);
+    }
     let mut seed = [0u8; 32];
     openssl::rand::rand_bytes(&mut seed).unwrap_or_else(|e| die(format!("rand: {e}")));
     access::init_ids(&seed);
@@ -654,17 +727,6 @@ fn worker(
             json!({"feature": "ktls full", "risk": "a TLS 1.3 KeyUpdate ends the session (FreeBSD KTLS cannot rekey; nbtls K4)", "legs": args.legs.describe()}),
         );
     }
-    let tls_err = match &tls_dir {
-        Some(d) => install_gateway(&tls, d, None),
-        None => {
-            event(
-                "tls_ca_unavailable",
-                json!({"error": format!("{}: not found", args.tls_dir)}),
-            );
-            None
-        }
-    };
-
     // Narrow what each kept descriptor may do. Listening/accepted sockets are
     // left as-is: capability mode already forbids bind/connect, and accepted
     // sockets inherit the listener's rights (tokio needs kevent/fcntl/ioctl).
@@ -682,13 +744,6 @@ fn worker(
                 &[CAP_LOOKUP, CAP_READ, CAP_FSTAT, CAP_SEEK, CAP_MMAP_R],
                 "policy dir",
             )?;
-            if let Some(t) = &tls_dir {
-                sandbox::limit(
-                    t.as_raw_fd(),
-                    &[CAP_LOOKUP, CAP_READ, CAP_FSTAT, CAP_SEEK],
-                    "tls dir",
-                )?;
-            }
             sandbox::limit(1, &[CAP_WRITE, CAP_FSTAT], "stdout")?;
             sandbox::limit(2, &[CAP_WRITE, CAP_FSTAT], "stderr")?;
             sandbox::limit(0, &[CAP_FSTAT], "stdin")?;
@@ -802,9 +857,7 @@ fn worker(
         }
         tokio::spawn(watch_categories(cats.clone(), ctx.clone()));
         tokio::spawn(watch_policy(dir, name, cats, ctx.clone()));
-        if let Some(t) = tls_dir {
-            tokio::spawn(watch_tls(t, ctx.clone(), tls_err));
-        }
+        tokio::spawn(watch_tls(signer, ctx.clone()));
         accept_loop(explicit, ctx, Front::Explicit).await;
     });
     std::process::exit(0);
@@ -970,16 +1023,13 @@ fn dlp_check(p: &Policy) {
     }
 }
 
-/// Pick up a renewed gateway CA bundle (ptagent replaces it atomically).
-/// While no CA is usable, keep retrying: a permission fix does not change mtime.
-async fn watch_tls(dir: File, ctx: Arc<Ctx>, mut last_err: Option<String>) {
-    let mut last = policy_mtime(&dir, BUNDLE_NAME);
+/// Pick up a renewed gateway CA: the signer reloads the bundle when it
+/// changed and says which CA it signs with now.
+async fn watch_tls(signer: Arc<signer::Client>, ctx: Arc<Ctx>) {
     loop {
         tokio::time::sleep(TLS_RELOAD_INTERVAL).await;
-        let m = policy_mtime(&dir, BUNDLE_NAME);
-        if m != last || !ctx.tls.ready() {
-            last = m;
-            last_err = install_gateway(&ctx.tls, &dir, last_err.as_deref());
+        if let Ok(ca) = signer.status().await {
+            ctx.tls.set_ca(ca);
         }
     }
 }

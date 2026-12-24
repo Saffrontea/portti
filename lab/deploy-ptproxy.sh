@@ -15,6 +15,7 @@ if testing; then
 fi
 jexec build sh -c "cd $SRC && cargo build --release -q --features '$F'"
 jexec ptgw pw usershow ptproxy >/dev/null 2>&1 || jexec ptgw pw useradd ptproxy -c "portti proxy" -d /nonexistent -s /usr/sbin/nologin
+jexec ptgw pw usershow ptsign >/dev/null 2>&1 || jexec ptgw pw useradd ptsign -c "portti leaf signer (holds the gateway CA key)" -d /nonexistent -s /usr/sbin/nologin
 install -d $J/ptgw/usr/local/bin $J/ptgw/usr/local/etc/rc.d $J/ptgw/usr/local/etc/ptproxy
 changed=${PORTTI_RESTART:-}
 install_if_changed $S/target/release/ptproxy $J/ptgw/usr/local/bin/ptproxy 755 && changed=1

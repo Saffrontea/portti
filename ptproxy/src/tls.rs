@@ -1,32 +1,24 @@
 //! TLS for inspection, on the base system's OpenSSL.
 //!
-//! - Gateway CA (intermediate + key) comes from ptagent's bundle.
-//! - Leaf certificates are minted per host, signed by the gateway CA, and
-//!   cached; all leaves share one in-memory key.
+//! - Leaf certificates come from the signer process (signer.rs), which alone
+//!   holds the gateway CA key; here: the intermediate certificate it reports,
+//!   the leaves per host (cached), and the one in-memory key they all share.
 //! - Upstream connections are verified against the system trust store,
 //!   loaded into memory before cap_enter (no file access afterwards).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use openssl::asn1::Asn1Time;
-use openssl::bn::{BigNum, MsbOption};
 use openssl::ec::{EcGroup, EcKey};
-use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
 use openssl::ssl::{
     select_next_proto, AlpnError, Ssl, SslAcceptor, SslConnector, SslContext, SslMethod, SslVersion,
 };
-use openssl::x509::extension::{
-    AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
-    SubjectKeyIdentifier,
-};
 use openssl::x509::store::X509StoreBuilder;
-use openssl::x509::{X509Builder, X509NameBuilder, X509};
+use openssl::x509::X509;
 use std::borrow::BorrowMut;
 use tokio::net::TcpStream;
 
@@ -91,7 +83,6 @@ pub fn parse_tls_max(s: &str) -> Result<SslVersion, String> {
     }
 }
 
-const LEAF_LIFETIME: i64 = 7 * 24 * 3600;
 const LEAF_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 const LEAF_CACHE_MAX: usize = 2048;
 /// Offered to clients and origins alike, h2 preferred.
@@ -103,44 +94,6 @@ fn e<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
     move |err| format!("{what}: {err}")
 }
 
-pub struct Gateway {
-    inter: X509,
-    key: PKey<Private>,
-    not_after: i64,
-    pub subject: String,
-}
-
-impl Gateway {
-    /// Bundle = intermediate cert, root cert, PKCS#8 key (as written by ptagent).
-    pub fn from_bundle(pem: &[u8]) -> Result<Gateway, String> {
-        let certs = X509::stack_from_pem(pem).map_err(e("bundle certs"))?;
-        let inter = certs.into_iter().next().ok_or("bundle: no certificate")?;
-        let key = PKey::private_key_from_pem(pem).map_err(e("bundle key"))?;
-        if !inter.public_key().map_err(e("bundle"))?.public_eq(&key) {
-            return Err("bundle: key does not match the gateway certificate".into());
-        }
-        let epoch = Asn1Time::from_unix(0).map_err(e("time"))?;
-        let d = epoch.diff(inter.not_after()).map_err(e("time"))?;
-        let not_after = d.days as i64 * 86400 + d.secs as i64;
-        let subject = inter
-            .subject_name()
-            .entries_by_nid(Nid::COMMONNAME)
-            .next()
-            .and_then(|c| c.data().to_string().ok())
-            .unwrap_or_default();
-        Ok(Gateway {
-            inter,
-            key,
-            not_after,
-            subject,
-        })
-    }
-
-    pub fn not_after_unix(&self) -> i64 {
-        self.not_after
-    }
-}
-
 /// One minted leaf, as a TCP acceptor and as a QUIC (h3) server context.
 #[derive(Clone)]
 struct Leaf {
@@ -149,13 +102,14 @@ struct Leaf {
 }
 
 struct State {
-    gw: Option<Arc<Gateway>>,
+    ca: Option<crate::signer::CaInfo>,
     leaves: HashMap<String, (Instant, Leaf)>,
 }
 
 pub struct Tls {
     legs: Legs,
     leaf_key: PKey<Private>,
+    signer: Arc<crate::signer::Client>,
     connector: SslConnector,
     /// QUIC (h3) towards origins: TLS 1.3, same trust store, ALPN h3.
     /// None when upstream TLS is capped at 1.2 or h3 upstream is off.
@@ -172,7 +126,12 @@ fn now_unix() -> i64 {
 
 impl Tls {
     /// Must run before cap_enter: reads the trust store from `trust_dir`.
-    pub fn new(trust_dir: &Path, legs: Legs, upstream_h3: bool) -> Result<(Tls, usize), String> {
+    pub fn new(
+        trust_dir: &Path,
+        legs: Legs,
+        upstream_h3: bool,
+        signer: Arc<crate::signer::Client>,
+    ) -> Result<(Tls, usize), String> {
         openssl::init();
         let mut certs = Vec::new();
         for ent in std::fs::read_dir(trust_dir).map_err(e(&trust_dir.display().to_string()))? {
@@ -221,58 +180,69 @@ impl Tls {
         let tls = Tls {
             legs,
             leaf_key,
+            signer,
             connector: b.build(),
             quic_client,
             state: Mutex::new(State {
-                gw: None,
+                ca: None,
                 leaves: HashMap::new(),
             }),
         };
         Ok((tls, n))
     }
 
-    pub fn set_gateway(&self, gw: Gateway) {
+    /// The leaf key, for the signer (registered once, at start).
+    pub fn leaf_spki(&self) -> Result<Vec<u8>, String> {
+        self.leaf_key.public_key_to_der().map_err(e("leaf key"))
+    }
+
+    /// The CA the signer reports; leaves of an older one are dropped.
+    pub fn set_ca(&self, ca: crate::signer::CaInfo) {
         let mut st = self.state.lock().unwrap();
-        st.gw = Some(Arc::new(gw));
-        st.leaves.clear(); // minted by the previous CA
+        if st.ca.as_ref().map(|c| c.gen) != Some(ca.gen) {
+            st.leaves.clear(); // minted by the previous CA
+        }
+        st.ca = Some(ca);
     }
 
     pub fn ready(&self) -> bool {
         self.state
             .lock()
             .unwrap()
-            .gw
+            .ca
             .as_ref()
-            .is_some_and(|g| g.not_after > now_unix())
+            .is_some_and(|c| c.not_after > now_unix())
     }
 
     /// Acceptor presenting a leaf for `host` (cached).
-    pub fn acceptor(&self, host: &str) -> Result<Arc<SslAcceptor>, String> {
-        Ok(self.leaf(host)?.tcp)
+    pub async fn acceptor(&self, host: &str) -> Result<Arc<SslAcceptor>, String> {
+        Ok(self.leaf(host).await?.tcp)
     }
 
     /// TLS context for an inspected QUIC connection (TLS 1.3, ALPN h3),
     /// presenting the same leaf for `host` as TCP does (cached).
-    pub fn quic_context(&self, host: &str) -> Result<SslContext, String> {
-        Ok(self.leaf(host)?.quic)
+    pub async fn quic_context(&self, host: &str) -> Result<SslContext, String> {
+        Ok(self.leaf(host).await?.quic)
     }
 
-    fn leaf(&self, host: &str) -> Result<Leaf, String> {
-        let gw = {
+    async fn leaf(&self, host: &str) -> Result<Leaf, String> {
+        {
             let st = self.state.lock().unwrap();
             if let Some((t, l)) = st.leaves.get(host) {
                 if t.elapsed() < LEAF_CACHE_TTL {
                     return Ok(l.clone());
                 }
             }
-            st.gw.clone().ok_or("no gateway CA")?
-        };
-        let leaf = self.mint(&gw, host).map_err(e("mint leaf"))?;
+            if st.ca.is_none() {
+                return Err("no gateway CA".into());
+            }
+        }
+        let (ca, leaf) = self.signer.leaf(host).await?;
         let mut b =
             SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).map_err(e("acceptor"))?;
         b.set_private_key(&self.leaf_key).map_err(e("acceptor"))?;
         b.set_certificate(&leaf).map_err(e("acceptor"))?;
-        b.add_extra_chain_cert(gw.inter.clone())
+        b.add_extra_chain_cert(ca.inter.clone())
             .map_err(e("acceptor"))?;
         b.check_private_key().map_err(e("acceptor"))?;
         b.set_alpn_select_callback(|_, client| {
@@ -287,7 +257,7 @@ impl Tls {
         q.set_private_key(&self.leaf_key)
             .map_err(e("quic context"))?;
         q.set_certificate(&leaf).map_err(e("quic context"))?;
-        q.add_extra_chain_cert(gw.inter.clone())
+        q.add_extra_chain_cert(ca.inter.clone())
             .map_err(e("quic context"))?;
         q.check_private_key().map_err(e("quic context"))?;
         q.set_alpn_select_callback(|_, client| {
@@ -297,6 +267,7 @@ impl Tls {
             tcp,
             quic: q.build(),
         };
+        self.set_ca(ca);
         let mut st = self.state.lock().unwrap();
         if st.leaves.len() >= LEAF_CACHE_MAX {
             st.leaves.clear();
@@ -304,51 +275,6 @@ impl Tls {
         st.leaves
             .insert(host.to_string(), (Instant::now(), l.clone()));
         Ok(l)
-    }
-
-    fn mint(&self, gw: &Gateway, host: &str) -> Result<X509, openssl::error::ErrorStack> {
-        let now = now_unix();
-        let mut b = X509Builder::new()?;
-        b.set_version(2)?;
-        let mut serial = BigNum::new()?;
-        serial.rand(127, MsbOption::MAYBE_ZERO, false)?;
-        let serial = serial.to_asn1_integer()?;
-        b.set_serial_number(&serial)?;
-        let mut name = X509NameBuilder::new()?;
-        name.append_entry_by_text("O", "portti inspected")?;
-        if host.len() <= 64 {
-            name.append_entry_by_text("CN", host)?;
-        }
-        let name = name.build();
-        b.set_subject_name(&name)?;
-        b.set_issuer_name(gw.inter.subject_name())?;
-        b.set_pubkey(&self.leaf_key)?;
-        let not_before = Asn1Time::from_unix(now - 3600)?;
-        let not_after = Asn1Time::from_unix((now + LEAF_LIFETIME).min(gw.not_after))?;
-        b.set_not_before(&not_before)?;
-        b.set_not_after(&not_after)?;
-        b.append_extension(BasicConstraints::new().critical().build()?)?;
-        b.append_extension(KeyUsage::new().critical().digital_signature().build()?)?;
-        b.append_extension(ExtendedKeyUsage::new().server_auth().build()?)?;
-        let san = {
-            let ctx = b.x509v3_context(Some(&gw.inter), None);
-            let mut s = SubjectAlternativeName::new();
-            if host.parse::<IpAddr>().is_ok() {
-                s.ip(host);
-            } else {
-                s.dns(host);
-            }
-            s.build(&ctx)?
-        };
-        b.append_extension(san)?;
-        let ski = SubjectKeyIdentifier::new().build(&b.x509v3_context(Some(&gw.inter), None))?;
-        b.append_extension(ski)?;
-        let aki = AuthorityKeyIdentifier::new()
-            .keyid(false)
-            .build(&b.x509v3_context(Some(&gw.inter), None))?;
-        b.append_extension(aki)?;
-        b.sign(&gw.key, MessageDigest::sha256())?;
-        Ok(b.build())
     }
 
     /// TLS context for QUIC (h3) to origins; nbtls-quinn sets SNI and the
@@ -379,7 +305,7 @@ impl Tls {
     where
         T: BorrowMut<TcpStream> + Unpin,
     {
-        let acceptor = self.acceptor(host)?;
+        let acceptor = self.acceptor(host).await?;
         let ssl = Ssl::new(acceptor.context()).map_err(e("client ssl"))?;
         match tokio::time::timeout(
             Duration::from_secs(10),
@@ -393,106 +319,5 @@ impl Tls {
             )),
             Ok(Ok(s)) => Ok(s),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Build a throwaway root + gateway CA bundle in memory.
-    fn bundle() -> (Vec<u8>, X509) {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        let mk_key = || PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-        let (rk, ik) = (mk_key(), mk_key());
-        let name = |cn: &str| {
-            let mut n = X509NameBuilder::new().unwrap();
-            n.append_entry_by_text("CN", cn).unwrap();
-            n.build()
-        };
-        let ca = |subject: &str,
-                  issuer: &openssl::x509::X509NameRef,
-                  pubk: &PKey<Private>,
-                  signk: &PKey<Private>| {
-            let mut b = X509Builder::new().unwrap();
-            b.set_version(2).unwrap();
-            b.set_subject_name(&name(subject)).unwrap();
-            b.set_issuer_name(issuer).unwrap();
-            b.set_pubkey(pubk).unwrap();
-            b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-                .unwrap();
-            b.set_not_after(&Asn1Time::days_from_now(30).unwrap())
-                .unwrap();
-            b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
-                .unwrap();
-            b.append_extension(KeyUsage::new().critical().key_cert_sign().build().unwrap())
-                .unwrap();
-            b.sign(signk, MessageDigest::sha256()).unwrap();
-            b.build()
-        };
-        let root = ca("test root", &name("test root"), &rk, &rk);
-        let inter = ca("test gw", root.subject_name(), &ik, &rk);
-        let mut pem = inter.to_pem().unwrap();
-        pem.extend(root.to_pem().unwrap());
-        pem.extend(ik.private_key_to_pem_pkcs8().unwrap());
-        (pem, root)
-    }
-
-    #[test]
-    fn mint_verifies_against_root() {
-        let (pem, root) = bundle();
-        let gw = Gateway::from_bundle(&pem).unwrap();
-        assert_eq!(gw.subject, "test gw");
-        let dir = std::env::temp_dir().join(format!("ptproxy-trust-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("root.pem"), root.to_pem().unwrap()).unwrap();
-        let (tls, n) = Tls::new(&dir, Legs::default(), true).unwrap();
-        assert_eq!(n, 1);
-        let leaf = tls.mint(&gw, "www.example.org").unwrap();
-        // verify leaf -> gateway -> root
-        let mut sb = X509StoreBuilder::new().unwrap();
-        sb.add_cert(root).unwrap();
-        let store = sb.build();
-        let mut chain = openssl::stack::Stack::new().unwrap();
-        chain.push(gw.inter.clone()).unwrap();
-        let mut ctx = openssl::x509::X509StoreContext::new().unwrap();
-        let ok = ctx
-            .init(&store, &leaf, &chain, |c| c.verify_cert())
-            .unwrap();
-        assert!(ok, "leaf must chain to root");
-        let san = leaf.subject_alt_names().unwrap();
-        assert_eq!(
-            san.iter().next().unwrap().dnsname(),
-            Some("www.example.org")
-        );
-        // ip leaf
-        let ipleaf = tls.mint(&gw, "192.0.2.1").unwrap();
-        assert!(ipleaf
-            .subject_alt_names()
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .ipaddress()
-            .is_some());
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn bundle_key_mismatch_rejected() {
-        let (pem, _) = bundle();
-        let (other, _) = bundle();
-        // certs from one bundle, key from another
-        let mut mixed: Vec<u8> = Vec::new();
-        for c in X509::stack_from_pem(&pem).unwrap() {
-            mixed.extend(c.to_pem().unwrap());
-        }
-        mixed.extend(
-            PKey::private_key_from_pem(&other)
-                .unwrap()
-                .private_key_to_pem_pkcs8()
-                .unwrap(),
-        );
-        assert!(Gateway::from_bundle(&mixed).is_err());
     }
 }

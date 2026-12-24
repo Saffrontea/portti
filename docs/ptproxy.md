@@ -51,11 +51,20 @@ Set up by `setup-transparent.sh` (pf + local_unbound in ptgw, alice routed via p
 ## Capsicum / privilege separation (`src/sandbox.rs`, `src/broker.rs`)
 
 ```
+root: open the TLS dir
+ └ fork ─ signer (child, uid ptsign, no ptrace / core, cap_enter): the only holder of the gateway CA key
 root: open /dev/pf, bind 3128/3129, open policy dir
  └ fork ─ broker (parent, uid ptproxy): resolve + connect, pass socket back via SCM_RIGHTS
  │        floor: ports 80/443 only, public addresses only (no 10/8, 192.168/16, loopback, ...)
- └─────── worker (child, uid ptproxy, cap_enter): all request handling
+ └─────── worker (child, uid ptproxy, cap_enter): all request handling; leaves from the signer
 ```
+
+- Signer (`src/signer.rs`, `--signer-user`, default `ptsign`; required with `--user`, and never the same uid or
+  group): the worker parses everything clients and origins send, so it never holds the CA key. It registers its
+  one leaf public key at start and then asks, per host, for a leaf; the signer builds the certificate itself (one
+  DNS name or IP, no wildcard, serverAuth, ≤ 7 days and never past the CA, for the registered key only) and logs
+  each one (`{"event":"leaf_issued","host":..,"serial":..}`). A worker taken over gets leaves for names of its
+  choice while it runs, never the key.
 
 | worker fd | rights (`procstat fds -C`) |
 |---|---|
@@ -65,7 +74,17 @@ root: open /dev/pf, bind 3128/3129, open policy dir
 | 4 /dev/pf | `io`, ioctls limited to `DIOCNATLOOK` |
 | listeners / accepted sockets | not narrowed (capability mode already forbids bind/connect) |
 
-Startup event `sandboxed` shows `capability_mode: true` and `open("/etc/passwd")` → `ECAPMODE`.
+The worker holds no TLS directory and no CA key. The signer keeps only:
+
+| signer fd | rights |
+|---|---|
+| 0, 1, 2 | as the worker's |
+| TLS dir | `rd,se,fs,lo` — `gateway.pem` is re-read with `openat(2)` |
+| pair with the worker | `rd,wr` |
+
+Startup event `sandboxed` shows `capability_mode: true` and `open("/etc/passwd")` → `ECAPMODE`; the signer's
+`signer_started` shows its `capability_mode` and uid. If the signer dies the worker exits (`signer_gone`); if the
+worker dies the signer exits with it.
 If the broker dies the worker exits (`broker_gone`); if the worker dies the broker exits (`worker_exited`).
 Note: on the host, `ps` shows uid 1001 under whatever name the host gives that uid; inside ptgw it is `ptproxy`.
 
@@ -93,9 +112,10 @@ Policy:
 - Blocks in inspected TLS get a real 403 page. Bad origin certificate → 502 page
   (`upstream certificate rejected: ...`). `Host` ≠ TLS name → 421. Explicit CONNECT with SNI ≠ CONNECT host →
   dropped (`rule: sni-mismatch`). Transparent TLS without SNI is never inspected.
-- Gateway CA: `ptgw:/usr/local/etc/ptproxy/tls/gateway.pem`, `root:ptproxy 0640` (dir `0750`), set by ptagent
-  (`-tls-group ptproxy`) so the unprivileged worker can `openat` it. Re-read on mtime change, and retried every
-  10s while unusable.
+- Gateway CA: `ptgw:/usr/local/etc/ptproxy/tls/gateway.pem`, `root:ptsign 0640` (dir `0750`), set by ptagent
+  (`-tls-group ptsign`) so only the signer can `openat` it (worker and broker run as `ptproxy`). The worker asks
+  the signer every 10 s which CA it signs with; the signer re-reads the bundle on mtime change, and retries
+  while unusable.
 - Log fields: `path`, `tls` (`inspected` / `bypass`).
 - Clients must trust the portti root (`trust-portti-root.sh`), otherwise the handshake fails
   (`client TLS handshake: ... does the client trust portti Root CA?`).
