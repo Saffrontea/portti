@@ -412,8 +412,15 @@ async fn run(
         return Ok(());
     }
     let cats = ctx.categories(rules, &host, log);
-    let inspect =
-        name.is_some() && ctx.tls.ready() && rules.tls_mode(&host, &cats) == TlsMode::Inspect;
+    let inspect = name.is_some() && rules.tls_mode(&host, &cats) == TlsMode::Inspect;
+    if inspect && !ctx.tls.ready() {
+        // policy says inspect: without a CA that is an error, never relayed
+        log.action = "block";
+        log.rule = crate::CA_UNAVAILABLE.into();
+        log.error = Some("gateway CA unavailable: inspection required (fail-closed)".into());
+        log.refuse();
+        return Ok(());
+    }
     if who.org.is_none()
         && pol.require_auth
         && !(inspect && ctx.portal_usable(&pol, &log.client).is_some())

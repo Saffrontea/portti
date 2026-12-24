@@ -116,6 +116,9 @@ Policy:
   (`-tls-group ptsign`) so only the signer can `openat` it (worker and broker run as `ptproxy`). The worker asks
   the signer every 10 s which CA it signs with; the signer re-reads the bundle on mtime change, and retries
   while unusable.
+- No usable CA (missing, unreadable, expired): TLS that policy says to inspect is refused, never tunnelled
+  instead (`rule: ca-unavailable`, `error: gateway CA unavailable ...`): explicit CONNECT gets 503, transparent
+  TLS and QUIC are closed. `bypass` destinations and plain HTTP are unaffected.
 - Log fields: `path`, `tls` (`inspected` / `bypass`).
 - Clients must trust the portti root (`trust-portti-root.sh`), otherwise the handshake fails
   (`client TLS handshake: ... does the client trust portti Root CA?`).

@@ -258,8 +258,17 @@ async fn serve_tls(
     let user = who.user;
     let rules = pol.scope(who.org);
     let cats = ctx.categories(rules, &host, log);
-    let inspectable =
-        name.is_some() && ctx.tls.ready() && rules.tls_mode(&host, &cats) == TlsMode::Inspect;
+    let wants_inspect = name.is_some() && rules.tls_mode(&host, &cats) == TlsMode::Inspect;
+    if wants_inspect && !ctx.tls.ready() {
+        // policy says inspect: without a CA that is an error, never a tunnel
+        log.action = "block";
+        log.rule = crate::CA_UNAVAILABLE.into();
+        log.proto = "tls";
+        log.error = Some("gateway CA unavailable: inspection required (fail-closed)".into());
+        log.refuse();
+        return Ok(());
+    }
+    let inspectable = wants_inspect;
     if who.org.is_none() && pol.require_auth {
         // Inspectable: open it, every request inside goes to the portal.
         if ctx.portal_usable(&pol, &log.client).is_some() && inspectable {

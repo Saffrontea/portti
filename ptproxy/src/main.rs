@@ -71,6 +71,9 @@ use policy::Policy;
 
 const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 const TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(10);
+/// The rule in records of connections refused because policy says inspect
+/// and no gateway CA is usable (fail-closed: never tunnelled instead).
+pub const CA_UNAVAILABLE: &str = "ca-unavailable";
 const BUNDLE_NAME: &CStr = c"gateway.pem";
 
 pub struct Ctx {

@@ -199,7 +199,7 @@ impl Server {
         if s.dir.is_none() {
             event(
                 "tls_ca_unavailable",
-                json!({"error": "TLS directory not found at start", "effect": "TLS is tunnelled, not inspected"}),
+                json!({"error": "TLS directory not found at start", "effect": "TLS to inspect is refused (rule ca-unavailable)"}),
             );
         }
         s.reload();
@@ -237,7 +237,7 @@ impl Server {
                 if self.last_err.as_deref() != Some(err.as_str()) {
                     event(
                         "tls_ca_unavailable",
-                        json!({"error": err, "effect": "TLS is tunnelled, not inspected"}),
+                        json!({"error": err, "effect": "TLS to inspect is refused (rule ca-unavailable)"}),
                     );
                 }
                 self.last_err = Some(err);

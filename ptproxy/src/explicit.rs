@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use crate::auth::AuthError;
 use crate::http::{self, reply, reply_with};
 use crate::policy::{self, Action, Level, Req, TlsMode};
-use crate::{inspect, portal, sni, urlfilter, Access, Ctx};
+use crate::{inspect, portal, sni, urlfilter, Access, Ctx, CA_UNAVAILABLE};
 
 async fn bad_request(client: &mut TcpStream, log: &mut Access, why: &str) -> Result<(), String> {
     log.sent(reply(client, 400, "Bad Request", &format!("ptproxy: {why}\n")).await);
@@ -250,8 +250,18 @@ pub async fn serve(client: &mut TcpStream, ctx: &Arc<Ctx>, log: &mut Access) -> 
         log.path = p.chars().take(256).collect();
     }
     let cats = ctx.categories(rules, &host, log);
-    let inspectable =
-        is_connect && ctx.tls.ready() && rules.tls_mode(&host, &cats) == TlsMode::Inspect;
+    let wants_inspect = is_connect && rules.tls_mode(&host, &cats) == TlsMode::Inspect;
+    if wants_inspect && !ctx.tls.ready() {
+        // policy says inspect: without a CA that is an error, never a tunnel
+        log.action = "block";
+        log.rule = CA_UNAVAILABLE.into();
+        log.error = Some("gateway CA unavailable: inspection required (fail-closed)".into());
+        let body = format!("ptproxy: {host} is inspected, and inspection is unavailable now (gateway CA not loaded)\n");
+        log.sent(reply(client, 503, "Service Unavailable", &body).await);
+        log.local(503);
+        return Ok(());
+    }
+    let inspectable = wants_inspect;
     // (Req borrows a non-Sync header view: keep it out of the async state)
     // A CONNECT's own method and headers are not the requests inside: it is
     // decided at connection level, like a transparent TLS flow.
