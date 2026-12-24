@@ -81,6 +81,11 @@ Policy:
 - Mode: `bypass` list wins, then `inspect` list, then `default` (absent = `bypass`, i.e. nothing decrypted).
 - `paths`: `/exact` or `/prefix*`, query ignored. Path rules apply where the path is visible
   (plain HTTP, inspected TLS); at CONNECT/SNI level see `inner` above (inspect, else the strictest outcome).
+  Requests are compared, and sent to the origin, in one canonical form: `%XX` of unreserved characters
+  decoded, other escapes in upper case, non-ASCII escaped, `//` merged, `.`/`..` resolved (so `//a/`, `/%61/`,
+  `/x/../a/` are all `/a/`). Paths origins read in different ways are refused with 400 (`rule: bad-path`):
+  `%2F`, `%5C`, `%00`, a raw `\`, control bytes, a bad `%`. Patterns are stored canonical; one with `//` or a
+  whole `.`/`..` segment is a policy error. Not covered: origins that ignore case or strip `;params`.
 - Flow (inside the Capsicum worker): mint leaf for the SNI/CONNECT host (signed by the gateway CA, 7 days max,
   cached 24h, one shared P-256 key) → TLS accept (ALPN `http/1.1` only) → read one request → policy with path →
   broker connect → TLS to origin, verified against `/etc/ssl/certs` (loaded before `cap_enter`) → relay
@@ -176,11 +181,14 @@ the middlewares, right before the origin. Engine: crate `ptproxy-mw-dlp` (featur
    "patterns":[{"name":"conf","regex":"社外秘|CONFIDENTIAL","max_len":64}],"keywords":["Project Falcon"],"min_matches":1}
   ```
   Every rule whose scope matches applies, in order, up to the first matching `allow` (exempts from the rules after
-  it). One scan with the union of their detectors; a rule fires at `min_matches` findings; `block` beats `monitor`.
+  it). One scan with the union of their detectors; a rule fires at `min_matches` findings (default 1; above 1
+  only for `monitor` rules: a `block` rule stops at its first finding, since the findings before the Nth would
+  already be out); `block` beats `monitor`.
 - Detectors: `credit_card` (13–19 digits, single space/hyphen separators, first digit 2–6, Luhn), `my_number` (12
   digits or 4-4-4, 個人番号 check digit), `secrets` (PEM private keys, AWS `AKIA/ASIA…`, GitHub `gh?_`/`github_pat_`,
-  Slack `xox?-`, Google `AIza…`; reported as `secrets:<kind>`), `pattern:<rule>:<name>` (regex, RE2 syntax — Go
-  validates, Rust compiles), `keyword:<rule>` (case-insensitive). `x-www-form-urlencoded` is scanned decoded.
+  Slack `xox?-`, Google `AIza…`; reported as `secrets:<kind>`; word boundaries are ASCII, so a key right next to
+  Japanese text is found), `pattern:<rule>:<name>` (regex, RE2 syntax and meaning — Go validates, Rust compiles
+  it with `\d \w \s \b \B` rewritten to RE2's ASCII classes), `keyword:<rule>` (case-insensitive). `x-www-form-urlencoded` is scanned decoded.
 - How it stops: the scanner holds back the last *H* bytes (longest match a detector can make, + 2; patterns:
   `max_len`, ≤ 4096). A match not complete yet always starts in the held bytes, so **no byte of a match reaches the
   origin**; bytes before it may have. On a block the upstream request is aborted (h1 close / h2 RST_STREAM / h3 reset)

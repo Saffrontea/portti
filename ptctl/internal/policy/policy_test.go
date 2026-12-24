@@ -268,6 +268,53 @@ func TestPathsAndTLSMode(t *testing.T) {
 	}
 }
 
+// Spellings of one path that an origin reads as the same resource are one
+// path to the rules (requests are canonical before they are evaluated, as
+// in ptproxy), for block and allow rules alike; patterns are canonical too.
+func TestPathSpellings(t *testing.T) {
+	_, o := parseOrg(t, inOrg(`"default":"block"`, `"default":"block",
+		"rules":[{"name":"no-advisories","action":"block","hosts":["github.com"],"paths":["/%73ecurity/advisories*"]},
+		         {"name":"gh","action":"allow","hosts":["github.com"]},
+		         {"name":"public","action":"allow","hosts":["files.example"],"paths":["/public*"]}]`))
+	if got := o.Rules[0].Paths[0]; got != "/security/advisories*" {
+		t.Errorf("pattern stored as %q", got)
+	}
+	for _, c := range []struct{ host, path, want string }{
+		{"github.com", "/security/advisories/", "no-advisories"},
+		{"github.com", "//security/advisories/", "no-advisories"},
+		{"github.com", "/%73ecurity/advisories/", "no-advisories"},
+		{"github.com", "/x/../security/advisories/", "no-advisories"},
+		{"github.com", "/x/%2e%2e/security//advisories", "no-advisories"},
+		{"github.com", "/security/x", "gh"},
+		{"files.example", "/public/a", "public"},
+		{"files.example", "/public/../admin", "default"},
+		{"files.example", "/public//../admin", "default"},
+	} {
+		cp, err := CanonicalPath(c.path)
+		if err != nil {
+			t.Fatalf("%s: %v", c.path, err)
+		}
+		if r := o.Evaluate(c.host, HostCats{}, Req{Path: cp, Method: "GET", Headers: map[string]string{}}, nil).Rule; r != c.want {
+			t.Errorf("%s%s (as %s): got %s want %s", c.host, c.path, cp, r, c.want)
+		}
+	}
+	for _, bad := range []string{"/a%2Fb", "/a%2fb", "/a%5Cb", "/a%00", `/a\b`, "/a%", "/a%zz", "/a\tb"} {
+		if _, err := CanonicalPath(bad); err == nil {
+			t.Errorf("%q: accepted", bad)
+		}
+	}
+	for _, bad := range []string{"//a*", "/a//b", "/a/./b", "/a/../b", "/a/..", "/a%2F*", "/a*b"} {
+		if _, err := Parse([]byte(`{"default":"allow","rules":[{"name":"r","action":"block","hosts":["x"],"paths":["` + bad + `"]}]}`)); err == nil {
+			t.Errorf("pattern %q: accepted", bad)
+		}
+	}
+	for raw, want := range map[string]string{"/a/.": "/a/", "/a/..": "/", "/日本": "/%E6%97%A5%E6%9C%AC", "/%7euser": "/~user", "/a%3fb": "/a%3Fb", "/": "/"} {
+		if got, err := CanonicalPath(raw); err != nil || got != want {
+			t.Errorf("%q: got %q %v want %q", raw, got, err, want)
+		}
+	}
+}
+
 func TestFirewallNormalize(t *testing.T) {
 	_, o := parseOrg(t, inOrg(`"default":"allow"`, `"firewall":{"rules":[
 		{"name":"r","action":"allow","proto":"tcp","dst":["GitHub.com.","8.8.8.8","10.9.8.7/8","any"],"ports":[22]}]}`))
@@ -711,7 +758,8 @@ func TestDlpScope(t *testing.T) {
 		  {"name":"ok-upload","action":"allow","hosts":["upload.example.org"],"paths":["/approved*"]},
 		  {"name":"eng-watch","action":"monitor","hosts":["*"],"groups":["eng"],"detectors":["secrets"]},
 		  {"name":"cards","action":"block","hosts":["*.example.org","example.org"],"methods":["post","put"],"detectors":["credit_card"],
-		   "patterns":[{"name":"conf","regex":"社外秘","max_len":16}],"keywords":["Falcon"],"min_matches":2}]`))
+		   "patterns":[{"name":"conf","regex":"社外秘","max_len":16}],"keywords":["Falcon"]},
+		  {"name":"bulk-watch","action":"monitor","hosts":["bulk.example"],"detectors":["credit_card"],"min_matches":3}]`))
 	_ = p
 	alice, bob := o.User("alice"), o.User("bob")
 	names := func(h, path, m string, u *User) string {
@@ -754,6 +802,7 @@ func TestRejectsBadDlpRules(t *testing.T) {
 		`"dlp_rules":[{"name":"r","action":"block","hosts":["x"],"patterns":[{"name":"p","regex":"a","max_len":5000}]}]`, // max_len
 		`"dlp_rules":[{"name":"r","action":"block","hosts":["x"],"keywords":[""]}]`,                                      // empty keyword
 		`"dlp_rules":[{"name":"r","action":"block","hosts":["x"],"detectors":["secrets"],"min_matches":0}]`,              // min_matches
+		`"dlp_rules":[{"name":"r","action":"block","hosts":["x"],"detectors":["secrets"],"min_matches":2}]`,              // block: first finding
 		`"dlp_rules":[{"name":"dlp:x","action":"block","hosts":["x"],"detectors":["secrets"]}]`,                          // reserved
 		`"dlp_rules":[{"name":"r","action":"block","hosts":["x"],"detectors":["secrets"],"groups":["nope"]}]`,            // unknown group
 		`"dlp_rules":[{"name":"r","action":"block","hosts":["x"],"detectors":["secrets"]},{"name":"r","action":"monitor","hosts":["x"],"detectors":["secrets"]}]`,

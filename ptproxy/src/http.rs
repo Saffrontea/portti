@@ -157,7 +157,7 @@ pub fn origin_path(target: &str) -> Option<String> {
     }
     let uri: ::http::Uri = target.parse().ok()?;
     if target.starts_with('/') || target == "*" || uri.scheme_str() == Some("http") {
-        Some(uri_origin_path(&uri))
+        uri_origin_path(&uri).ok()
     } else {
         None
     }
@@ -165,13 +165,132 @@ pub fn origin_path(target: &str) -> Option<String> {
 
 /// The same path and query are evaluated by policy and sent to the origin.
 /// A query on an absolute URL without a path still has an origin path of /.
-pub fn uri_origin_path(uri: &::http::Uri) -> String {
+/// The path is canonical ([`canonical_path`]); the query is passed as it is.
+pub fn uri_origin_path(uri: &::http::Uri) -> Result<String, &'static str> {
     let path = uri.path();
-    let path = if path.is_empty() { "/" } else { path };
-    match uri.query() {
+    let path = match path {
+        "" => "/".to_string(),
+        "*" => "*".to_string(),
+        p => canonical_path(p)?,
+    };
+    Ok(match uri.query() {
         Some(q) => format!("{path}?{q}"),
-        None => path.to_string(),
+        None => path,
+    })
+}
+
+/// RFC 3986 unreserved: an escape of one of these means the byte itself.
+fn unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn hexval(b: u8) -> Option<u8> {
+    (b as char).to_digit(16).map(|d| d as u8)
+}
+
+/// Re-encode one path: `%XX` of an unreserved byte decoded, every other
+/// escape kept with upper-case hex, bytes outside printable ASCII escaped.
+/// Refused (one path that origins read in different ways): an escaped `/`,
+/// `\` or NUL, a raw `\`, control bytes, a `%` that is not an escape.
+fn reencode(p: &str) -> Result<String, &'static str> {
+    let b = p.as_bytes();
+    let mut out = String::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'%' {
+            let v = match (
+                b.get(i + 1).and_then(|&x| hexval(x)),
+                b.get(i + 2).and_then(|&x| hexval(x)),
+            ) {
+                (Some(h), Some(l)) => h << 4 | l,
+                _ => return Err("bad percent-escape in path"),
+            };
+            match v {
+                b'/' | b'\\' | 0 => return Err("ambiguous escape in path (%2F, %5C or %00)"),
+                v if unreserved(v) => out.push(v as char),
+                v => out.push_str(&format!("%{v:02X}")),
+            }
+            i += 3;
+            continue;
+        }
+        match c {
+            b'\\' => return Err("backslash in path"),
+            0..=0x1f | 0x7f => return Err("control character in path"),
+            0x80.. => out.push_str(&format!("%{c:02X}")),
+            c => out.push(c as char),
+        }
+        i += 1;
     }
+    Ok(out)
+}
+
+/// The one form of a request path that policy evaluates and the origin
+/// gets: re-encoded ([`reencode`]), empty segments (`//`) removed, `.` and
+/// `..` resolved (never above the root); a trailing `/` is kept. So
+/// `//a/`, `/%61/` and `/x/../a/` are all `/a/`.
+pub fn canonical_path(p: &str) -> Result<String, &'static str> {
+    if !p.starts_with('/') {
+        return Err("path must start with /");
+    }
+    let enc = reencode(p)?;
+    let segs: Vec<&str> = enc.split('/').collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut trailing = false;
+    for (i, s) in segs.iter().enumerate().skip(1) {
+        let last = i == segs.len() - 1;
+        match *s {
+            "" => trailing = last,
+            "." => trailing = last,
+            ".." => {
+                out.pop();
+                trailing = last;
+            }
+            s => {
+                out.push(s);
+                trailing = false;
+            }
+        }
+    }
+    let mut r = String::with_capacity(enc.len());
+    for s in &out {
+        r.push('/');
+        r.push_str(s);
+    }
+    if trailing || out.is_empty() {
+        r.push('/');
+    }
+    Ok(r)
+}
+
+/// A policy path pattern (`/exact` or `/prefix*`) in the form requests are
+/// compared in: re-encoded like [`canonical_path`]. One that canonicalising
+/// would change in structure (`//`, a whole `.` or `..` segment) is an error,
+/// so a pattern means what it says; a prefix may end in a partial segment
+/// (`/a/.*` matches `/a/.git`).
+pub fn canonical_pattern(pat: &str) -> Result<String, String> {
+    let (prefix, star) = match pat.strip_suffix('*') {
+        Some(p) => (p, "*"),
+        None => (pat, ""),
+    };
+    if !prefix.starts_with('/') {
+        return Err(format!("path {pat:?}: must start with /"));
+    }
+    if prefix.contains('*') {
+        return Err(format!("path {pat:?}: \"*\" only at the end"));
+    }
+    let enc = reencode(prefix).map_err(|e| format!("path {pat:?}: {e}"))?;
+    let segs: Vec<&str> = enc.split('/').collect();
+    for (i, s) in segs.iter().enumerate().skip(1) {
+        let last = i == segs.len() - 1;
+        let whole = !last || star.is_empty();
+        if (s.is_empty() && !last) || (whole && (*s == "." || *s == "..")) {
+            return Err(format!(
+                "path {pat:?}: not canonical (no \"//\", \".\" or \"..\" segments)"
+            ));
+        }
+    }
+    Ok(format!("{enc}{star}"))
 }
 
 /// `end` / `code` for an I/O error on one side (LOGGING.md "End values").
@@ -373,10 +492,85 @@ mod tests {
             ("*", "*"),
         ] {
             assert_eq!(origin_path(target).as_deref(), Some(expected));
-            assert_eq!(uri_origin_path(&target.parse().unwrap()), expected);
+            assert_eq!(
+                uri_origin_path(&target.parse().unwrap()).as_deref(),
+                Ok(expected)
+            );
         }
-        for target in ["", "https://h/secret", "h:80", "/a#fragment"] {
+        for target in [
+            "",
+            "https://h/secret",
+            "h:80",
+            "/a#fragment",
+            "/a%2Fb",
+            "/a%5cb",
+        ] {
             assert!(origin_path(target).is_none(), "{target}");
+        }
+    }
+
+    /// Spellings of one path an origin may read as the same resource come
+    /// out as one form; the query is left alone.
+    #[test]
+    fn canonical_paths() {
+        for (raw, want) in [
+            ("/", "/"),
+            ("/security/advisories/", "/security/advisories/"),
+            ("//security/advisories/", "/security/advisories/"),
+            ("/%73ecurity/advisories/", "/security/advisories/"),
+            ("/%2e%2E/security/advisories", "/security/advisories"),
+            ("/x/../security/advisories/", "/security/advisories/"),
+            ("/x/%2e%2e/security/advisories/", "/security/advisories/"),
+            ("/./security//./advisories", "/security/advisories"),
+            ("/public/../admin", "/admin"),
+            ("/public//../admin", "/admin"),
+            ("/../../a", "/a"),
+            ("/a/..", "/"),
+            ("/a/.", "/a/"),
+            ("/a/b/..", "/a/"),
+            ("/a%3fb", "/a%3Fb"),
+            ("/a%20b", "/a%20b"),
+            ("/%7euser", "/~user"),
+            ("/日本", "/%E6%97%A5%E6%9C%AC"),
+            ("/%e6%97%a5", "/%E6%97%A5"),
+            ("/.well-known/x", "/.well-known/x"),
+            ("/a;b=1/c", "/a;b=1/c"),
+        ] {
+            assert_eq!(canonical_path(raw).as_deref(), Ok(want), "{raw}");
+            assert_eq!(
+                canonical_path(want).as_deref(),
+                Ok(want),
+                "idempotent: {want}"
+            );
+        }
+        for bad in [
+            "/a%2fb", "/a%2Fb", "/a%5Cb", "/a%00", "/a\\b", "/a%", "/a%4", "/a%zz", "/a\tb", "a",
+        ] {
+            assert!(canonical_path(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            uri_origin_path(&"/x/../a?q=/../b".parse().unwrap()).as_deref(),
+            Ok("/a?q=/../b")
+        );
+    }
+
+    #[test]
+    fn canonical_patterns() {
+        for (raw, want) in [
+            ("/security/advisories*", "/security/advisories*"),
+            ("/%73ecurity*", "/security*"),
+            ("/日本*", "/%E6%97%A5%E6%9C%AC*"),
+            ("/a/", "/a/"),
+            ("/a/.*", "/a/.*"),
+            ("/a/..*", "/a/..*"),
+            ("/*", "/*"),
+        ] {
+            assert_eq!(canonical_pattern(raw).as_deref(), Ok(want), "{raw}");
+        }
+        for bad in [
+            "//a*", "/a//b", "/a/./b", "/a/../b", "/a/.", "/a/..", "/a%2F*", "/a*b", "a*",
+        ] {
+            assert!(canonical_pattern(bad).is_err(), "{bad}");
         }
     }
 }

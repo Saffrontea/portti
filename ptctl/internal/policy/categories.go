@@ -172,10 +172,8 @@ func (rs *Ruleset) normalizeCategories(global [][]string) error {
 				}
 				e.Hosts[k] = n
 			}
-			for _, p := range e.Paths {
-				if err := validPath(p); err != nil {
-					return fmt.Errorf("policy: rule %q: except path %q: %w", r.Name, p, err)
-				}
+			if err := canonPaths(e.Paths); err != nil {
+				return fmt.Errorf("policy: rule %q: except: %w", r.Name, err)
 			}
 		}
 	}

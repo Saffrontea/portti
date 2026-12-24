@@ -967,7 +967,9 @@ impl Ruleset {
                 for h in &mut e.hosts {
                     *h = normalize_host(h);
                 }
+                canon_paths(&mut e.paths, &format!("rule {} except", r.name))?;
             }
+            canon_paths(&mut r.paths, &format!("rule {}", r.name))?;
             match r.require.as_deref() {
                 None => {}
                 Some("user") if r.action == Action::Allow => {}
@@ -1040,6 +1042,7 @@ impl Ruleset {
             for s in &mut r.status {
                 *s = s.trim().to_ascii_lowercase();
             }
+            canon_paths(&mut r.paths, &format!("response rule {}", r.name))?;
         }
         for r in &mut self.dlp_rules {
             if r.hosts.is_empty() && r.categories.is_empty() {
@@ -1060,6 +1063,14 @@ impl Ruleset {
             }
             for m in &mut r.methods {
                 *m = m.trim().to_ascii_uppercase();
+            }
+            canon_paths(&mut r.paths, &format!("dlp rule {}", r.name))?;
+            // the findings before the Nth would already be out (ptctl refuses it too)
+            if r.action == DlpAction::Block && r.min_matches > 1 {
+                return Err(format!(
+                    "policy: dlp rule {}: min_matches > 1 is for monitor rules (a block rule stops at its first finding)",
+                    r.name
+                ));
             }
             #[cfg(feature = "dlp")]
             {
@@ -1301,7 +1312,18 @@ impl Ruleset {
     }
 }
 
-/// `/exact` or `/prefix*`; query string and fragment are ignored.
+/// Path patterns in the form requests are compared in (`http::canonical_pattern`).
+fn canon_paths(v: &mut [String], what: &str) -> Result<(), String> {
+    for p in v {
+        *p = crate::http::canonical_pattern(p).map_err(|e| format!("policy: {what}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `path` is canonical (`http::canonical_path`, as every request path is
+/// before it is evaluated) and `pattern` too (`canon_paths`, at load): so
+/// a plain comparison sees through `//`, `%73`, `/x/../`. `/exact` or
+/// `/prefix*`; query string and fragment are ignored.
 pub fn path_matches(pattern: &str, path: &str) -> bool {
     let p = path.split(['?', '#']).next().unwrap_or("");
     match pattern.strip_suffix('*') {
@@ -1434,7 +1456,8 @@ mod tests {
                  {"name":"ok-upload","action":"allow","hosts":["upload.example.org"],"paths":["/approved*"]},
                  {"name":"eng-watch","action":"monitor","hosts":["*"],"groups":["eng"],"detectors":["secrets"]},
                  {"name":"cards","action":"block","hosts":["*.example.org","example.org"],"methods":["post","put"],"detectors":["credit_card"],
-                  "patterns":[{"name":"conf","regex":"社外秘","max_len":16}],"keywords":["Falcon"],"min_matches":2}]"#,
+                  "patterns":[{"name":"conf","regex":"社外秘","max_len":16}],"keywords":["Falcon"]},
+                 {"name":"bulk-watch","action":"monitor","hosts":["bulk.example"],"detectors":["credit_card"],"min_matches":3}]"#,
         ))
         .unwrap();
         let o = org(&p);
@@ -1791,6 +1814,63 @@ mod tests {
                 .rule,
             "everyone"
         );
+    }
+
+    /// A block rule fires at its first finding: one that would only fire at
+    /// the Nth would have let the first ones out, and is refused.
+    #[test]
+    fn dlp_block_needs_one_finding() {
+        let doc = |a: &str, n: u64| {
+            format!(
+                r#"{{"default":"allow","dlp_rules":[{{"name":"r","action":"{a}","hosts":["x"],"detectors":["credit_card"],"min_matches":{n}}}]}}"#
+            )
+        };
+        assert!(Policy::parse(&doc("block", 2)).is_err());
+        assert!(Policy::parse(&doc("block", 1)).is_ok());
+        assert!(Policy::parse(&doc("monitor", 2)).is_ok());
+    }
+
+    /// Spellings of one path an origin reads as the same resource are one
+    /// path to the rules: requests are evaluated in canonical form
+    /// (`uri_origin_path`), patterns are canonical from load on.
+    #[test]
+    fn path_spellings_are_one_path() {
+        let p = Policy::parse(&in_org(
+            r#""default":"block""#,
+            r#""default":"block",
+                "rules":[{"name":"no-advisories","action":"block","hosts":["github.com"],"paths":["/%73ecurity/advisories*"]},
+                         {"name":"gh","action":"allow","hosts":["github.com"]},
+                         {"name":"public","action":"allow","hosts":["files.example"],"paths":["/public*"]}]"#,
+        ))
+        .unwrap();
+        let rs = &org(&p).ruleset;
+        assert_eq!(rs.rules[0].paths, ["/security/advisories*"]);
+        let none = H(vec![]);
+        for (host, raw, want) in [
+            ("github.com", "/security/advisories/", "no-advisories"),
+            ("github.com", "//security/advisories/", "no-advisories"),
+            ("github.com", "/%73ecurity/advisories/", "no-advisories"),
+            ("github.com", "/x/../security/advisories/", "no-advisories"),
+            (
+                "github.com",
+                "/x/%2e%2e/security//advisories",
+                "no-advisories",
+            ),
+            ("github.com", "/security/x", "gh"),
+            ("files.example", "/public/a", "public"),
+            ("files.example", "/public/../admin", "default"),
+            ("files.example", "/public//../admin", "default"),
+        ] {
+            let path = crate::http::uri_origin_path(&raw.parse().unwrap()).unwrap();
+            let d = rs.evaluate(host, &NOCATS, Req::new(Some(&path), "GET", &none), None);
+            assert_eq!(d.rule, want, "{host}{raw} (as {path})");
+        }
+        for bad in ["//a*", "/a//b", "/a/./b", "/a/../b", "/a%2F*"] {
+            let doc = format!(
+                r#"{{"default":"allow","rules":[{{"name":"r","action":"block","hosts":["x"],"paths":["{bad}"]}}]}}"#
+            );
+            assert!(Policy::parse(&doc).is_err(), "pattern {bad}");
+        }
     }
 
     #[test]

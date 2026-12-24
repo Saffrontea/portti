@@ -38,11 +38,28 @@ func TestRustVectors(t *testing.T) {
 			Action  string            `json:"action"`
 			Rule    string            `json:"rule"`
 			Inner   bool              `json:"inner"`
+			// kind "path": canonical_path / canonical_pattern of Path
+			Canonical    string `json:"canonical"`
+			Error        bool   `json:"error"`
+			Pattern      string `json:"pattern"`
+			PatternError bool   `json:"pattern_error"`
 		}
 		if err := json.Unmarshal(sc.Bytes(), &v); err != nil {
 			t.Fatal(err)
 		}
 		n++
+		if v.Kind == "path" {
+			c, err := CanonicalPath(v.Path)
+			pc, perr := CanonicalPattern(v.Path)
+			if c != v.Canonical || (err != nil) != v.Error || pc != v.Pattern || (perr != nil) != v.PatternError {
+				bad++
+				if bad <= 5 {
+					t.Errorf("#%d path %q: Go %q/%v pattern %q/%v, ptproxy %q/%v pattern %q/%v", n, v.Path, c, err, pc, perr,
+						v.Canonical, v.Error, v.Pattern, v.PatternError)
+				}
+			}
+			continue
+		}
 		p, err := Parse(v.Policy)
 		if err != nil {
 			bad++

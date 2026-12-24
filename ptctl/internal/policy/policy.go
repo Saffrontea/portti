@@ -461,10 +461,8 @@ func (rs *Ruleset) normalize(anon bool, global [][]string) error {
 			}
 			r.Hosts[j] = n
 		}
-		for _, pth := range r.Paths {
-			if err := validPath(pth); err != nil {
-				return fmt.Errorf("policy: rule %q: path %q: %w", r.Name, pth, err)
-			}
+		if err := canonPaths(r.Paths); err != nil {
+			return fmt.Errorf("policy: rule %q: %w", r.Name, err)
 		}
 		for j, m := range r.Methods {
 			n := strings.ToUpper(strings.TrimSpace(m))
@@ -550,10 +548,8 @@ func (rs *Ruleset) normalizeDlpRules(anon bool) error {
 			}
 			r.Hosts[j] = n
 		}
-		for _, pth := range r.Paths {
-			if err := validPath(pth); err != nil {
-				return fmt.Errorf("%s: path %q: %w", where, pth, err)
-			}
+		if err := canonPaths(r.Paths); err != nil {
+			return fmt.Errorf("%s: %w", where, err)
 		}
 		for j, m := range r.Methods {
 			n := strings.ToUpper(strings.TrimSpace(m))
@@ -611,6 +607,11 @@ func (r *DlpRule) normalizeMatchers(where string) error {
 	}
 	if r.MinMatches != nil && *r.MinMatches == 0 {
 		return fmt.Errorf("%s: min_matches must be >= 1 (omit it for 1)", where)
+	}
+	// A block stops the body before any byte of the finding that fires it,
+	// but the findings before the Nth would already have gone out.
+	if r.Action == DlpBlock && r.MinMatches != nil && *r.MinMatches > 1 {
+		return fmt.Errorf("%s: min_matches > 1 is for monitor rules (a block rule stops at its first finding)", where)
 	}
 	if r.Action != DlpAllow && len(r.Detectors) == 0 && len(r.Patterns) == 0 && len(r.Keywords) == 0 {
 		return fmt.Errorf("%s: needs detectors, patterns or keywords", where)
@@ -682,10 +683,8 @@ func (rs *Ruleset) normalizeResponseRules(anon bool) error {
 			}
 			r.Hosts[j] = n
 		}
-		for _, pth := range r.Paths {
-			if err := validPath(pth); err != nil {
-				return fmt.Errorf("%s: path %q: %w", where, pth, err)
-			}
+		if err := canonPaths(r.Paths); err != nil {
+			return fmt.Errorf("%s: %w", where, err)
 		}
 		if err := checkNames(r.Users); err != nil {
 			return fmt.Errorf("%s: users: %w", where, err)
@@ -721,25 +720,156 @@ func (rs *Ruleset) normalizeResponseRules(anon bool) error {
 	return nil
 }
 
-func validPath(p string) error {
-	if !strings.HasPrefix(p, "/") {
-		return errors.New(`must start with "/"`)
-	}
-	if len(p) > 512 {
-		return errors.New("too long")
-	}
-	if i := strings.IndexByte(p, '*'); i >= 0 && i != len(p)-1 {
-		return errors.New(`"*" is only allowed at the end`)
-	}
-	for _, c := range p {
-		if c <= ' ' || c == 0x7f || c == '?' || c == '#' {
-			return fmt.Errorf("invalid character %q", c)
+// canonPaths validates path patterns and rewrites them in the form requests
+// are compared in (CanonicalPattern).
+func canonPaths(v []string) error {
+	for i, p := range v {
+		if len(p) > 512 {
+			return fmt.Errorf("path %q: too long", p)
 		}
+		for _, c := range p {
+			if c == ' ' || c == '?' || c == '#' {
+				return fmt.Errorf("path %q: invalid character %q", p, c)
+			}
+		}
+		c, err := CanonicalPattern(p)
+		if err != nil {
+			return err
+		}
+		v[i] = c
 	}
 	return nil
 }
 
+// unreserved: RFC 3986; an escape of one of these means the byte itself.
+func unreserved(b byte) bool {
+	return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' || '0' <= b && b <= '9' || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+func unhex(b byte) (byte, bool) {
+	switch {
+	case '0' <= b && b <= '9':
+		return b - '0', true
+	case 'a' <= b && b <= 'f':
+		return b - 'a' + 10, true
+	case 'A' <= b && b <= 'F':
+		return b - 'A' + 10, true
+	}
+	return 0, false
+}
+
+// reencode mirrors ptproxy http.rs: %XX of an unreserved byte decoded, other
+// escapes upper-case, bytes outside printable ASCII escaped. Refused: an
+// escaped "/", "\\" or NUL, a raw "\\", control bytes, a "%" that is no escape.
+func reencode(p string) (string, error) {
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c == '%' {
+			var h, l byte
+			ok := i+2 < len(p)
+			if ok {
+				var ok1, ok2 bool
+				h, ok1 = unhex(p[i+1])
+				l, ok2 = unhex(p[i+2])
+				ok = ok1 && ok2
+			}
+			if !ok {
+				return "", errors.New("bad percent-escape in path")
+			}
+			switch v := h<<4 | l; {
+			case v == '/' || v == '\\' || v == 0:
+				return "", errors.New("ambiguous escape in path (%2F, %5C or %00)")
+			case unreserved(v):
+				b.WriteByte(v)
+			default:
+				fmt.Fprintf(&b, "%%%02X", v)
+			}
+			i += 2
+			continue
+		}
+		switch {
+		case c == '\\':
+			return "", errors.New("backslash in path")
+		case c <= 0x1f || c == 0x7f:
+			return "", errors.New("control character in path")
+		case c >= 0x80:
+			fmt.Fprintf(&b, "%%%02X", c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), nil
+}
+
+// CanonicalPath mirrors ptproxy's canonical_path: the one form of a request
+// path that policy evaluates and the origin gets (re-encoded, "//" removed,
+// "." and ".." resolved, never above the root; a trailing "/" kept).
+func CanonicalPath(p string) (string, error) {
+	if !strings.HasPrefix(p, "/") {
+		return "", errors.New("path must start with /")
+	}
+	enc, err := reencode(p)
+	if err != nil {
+		return "", err
+	}
+	segs := strings.Split(enc, "/")[1:]
+	var out []string
+	trailing := false
+	for i, s := range segs {
+		last := i == len(segs)-1
+		switch s {
+		case "", ".":
+			trailing = last
+		case "..":
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			trailing = last
+		default:
+			out = append(out, s)
+			trailing = false
+		}
+	}
+	r := "/" + strings.Join(out, "/")
+	if trailing && len(out) > 0 {
+		r += "/"
+	}
+	return r, nil
+}
+
+// CanonicalPattern mirrors ptproxy's canonical_pattern: "/exact" or
+// "/prefix*" re-encoded like CanonicalPath; "//" and whole "." / ".."
+// segments are errors (a prefix may end in a partial one: "/a/.*").
+func CanonicalPattern(pat string) (string, error) {
+	prefix, isPrefix := strings.CutSuffix(pat, "*")
+	star := ""
+	if isPrefix {
+		star = "*"
+	}
+	if !strings.HasPrefix(prefix, "/") {
+		return "", fmt.Errorf("path %q: must start with /", pat)
+	}
+	if strings.Contains(prefix, "*") {
+		return "", fmt.Errorf(`path %q: "*" only at the end`, pat)
+	}
+	enc, err := reencode(prefix)
+	if err != nil {
+		return "", fmt.Errorf("path %q: %v", pat, err)
+	}
+	segs := strings.Split(enc, "/")[1:]
+	for i, s := range segs {
+		last := i == len(segs)-1
+		whole := !last || !isPrefix
+		if (s == "" && !last) || (whole && (s == "." || s == "..")) {
+			return "", fmt.Errorf(`path %q: not canonical (no "//", "." or ".." segments)`, pat)
+		}
+	}
+	return enc + star, nil
+}
+
 // PathMatches mirrors ptproxy: "/exact" or "/prefix*"; query/fragment ignored.
+// path is canonical (CanonicalPath) and pattern too (canonPaths, at Parse).
 func PathMatches(pattern, path string) bool {
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]

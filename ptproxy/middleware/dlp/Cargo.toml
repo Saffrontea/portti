@@ -6,3 +6,4 @@ description = "ptproxy DLP engine: streaming detectors for request bodies"
 
 [dependencies]
 regex = "1"
+regex-syntax = "0.8"

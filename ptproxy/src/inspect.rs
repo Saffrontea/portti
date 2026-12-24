@@ -635,8 +635,16 @@ impl Conn {
             Version::HTTP_2 => "h2",
             _ => "h1",
         };
+        // Canonical (http::canonical_path): what policy evaluates is what the
+        // origin gets; a path origins could read in different ways is refused.
         let path = uri_origin_path(req.uri());
-        log.path = path.chars().take(MAX_LOGGED_PATH).collect();
+        log.path = match &path {
+            Ok(p) => p.as_str(),
+            Err(_) => req.uri().path(),
+        }
+        .chars()
+        .take(MAX_LOGGED_PATH)
+        .collect();
         let stats = Arc::new(ReqStats::default());
         let (parts, body) = req.into_parts();
         let body = Counted {
@@ -647,7 +655,16 @@ impl Conn {
         let req = Request::from_parts(parts, body);
 
         let mut pending = Unanswered(Some(log));
-        let out = self.decide(req, &path, pending.0.as_mut().unwrap()).await;
+        let out = match &path {
+            Ok(p) => self.decide(req, p, pending.0.as_mut().unwrap()).await,
+            Err(e) => {
+                let log = pending.0.as_mut().unwrap();
+                log.action = "block";
+                log.rule = "bad-path".into();
+                log.error = Some(e.to_string());
+                self.local(log, text(400, format!("ptproxy: {e}\n")))
+            }
+        };
         let log = pending.0.take().unwrap();
         let (parts, body, cap) = match out {
             Outcome::Local(resp) => {
@@ -837,7 +854,14 @@ impl Conn {
                 return self.local(log, a.response.map(Full::new));
             }
             state = std::mem::take(&mut parts.extensions);
-            up_path = uri_origin_path(&parts.uri);
+            // a middleware may have rewritten it: canonical again, or refused
+            up_path = match uri_origin_path(&parts.uri) {
+                Ok(p) => p,
+                Err(e) => {
+                    log.error = Some(format!("middleware path: {e}"));
+                    return self.local(log, text(500, format!("ptproxy: middleware path: {e}\n")));
+                }
+            };
         }
 
         // DLP: the body as it goes upstream (after the middlewares).

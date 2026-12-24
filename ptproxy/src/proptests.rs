@@ -231,10 +231,53 @@ fn vectors() {
         Config::default(),
         TestRng::deterministic_rng(RngAlgorithm::ChaCha),
     );
+    // canonical paths and patterns (http.rs): pieces that canonicalising
+    // looks at, glued in random orders
+    let piece = prop::sample::select(vec![
+        "/",
+        "a",
+        "x",
+        ".",
+        "..",
+        "%2e",
+        "%2E%2e",
+        "%61",
+        "%2F",
+        "%5c",
+        "%00",
+        "%",
+        "%4",
+        "%zz",
+        "%e6%97%a5",
+        "日",
+        "\\",
+        "*",
+        ";b",
+        "~",
+        "%7E",
+        "%20",
+        "-",
+    ]);
+    let pstrat = prop::collection::vec(piece, 1..8);
+    let mut lines = String::new();
+    for _ in 0..3000 {
+        let parts = pstrat.new_tree(&mut runner).unwrap().current();
+        let raw = format!("/{}", parts.concat());
+        let (c, e) = match crate::http::canonical_path(&raw) {
+            Ok(c) => (c, false),
+            Err(_) => (String::new(), true),
+        };
+        let (pc, pe) = match crate::http::canonical_pattern(&raw) {
+            Ok(c) => (c, false),
+            Err(_) => (String::new(), true),
+        };
+        let v = json!({"kind": "path", "path": raw, "canonical": c, "error": e, "pattern": pc, "pattern_error": pe});
+        lines.push_str(&v.to_string());
+        lines.push('\n');
+    }
     let path = prop::option::of(prop::sample::select(vec!["/", "/x", "/x/1?q", "/y", "/z"]));
     let method = prop::option::of(prop::sample::select(vec!["GET", "POST", "CONNECT", "get"]));
     let strat = (org_policy(), client_host(), path, method, headers(), user());
-    let mut lines = String::new();
     for _ in 0..3000 {
         let (doc, host, path, method, hdrs, u) = strat.new_tree(&mut runner).unwrap().current();
         let p = Policy::parse(&doc.to_string()).unwrap();

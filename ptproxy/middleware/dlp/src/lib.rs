@@ -99,11 +99,13 @@ fn secrets() -> &'static [Probe] {
     S.get_or_init(|| {
         [
             ("pem_private_key", r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----", 64),
-            ("aws_access_key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", 22),
-            ("github_token", r"\bgh[pousr]_[A-Za-z0-9]{36}\b", 42),
-            ("github_token", r"\bgithub_pat_[A-Za-z0-9_]{82}\b", 95),
-            ("slack_token", r"\bxox[abprs]-[A-Za-z0-9-]{10,200}", 210),
-            ("google_api_key", r"\bAIza[0-9A-Za-z_-]{35}", 41),
+            // (?-u:\b): an ASCII word boundary, so a key right next to
+            // Japanese text (キーはAKIA…です) still has its boundaries
+            ("aws_access_key", r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)", 22),
+            ("github_token", r"(?-u:\b)gh[pousr]_[A-Za-z0-9]{36}(?-u:\b)", 42),
+            ("github_token", r"(?-u:\b)github_pat_[A-Za-z0-9_]{82}(?-u:\b)", 95),
+            ("slack_token", r"(?-u:\b)xox[abprs]-[A-Za-z0-9-]{10,200}", 210),
+            ("google_api_key", r"(?-u:\b)AIza[0-9A-Za-z_-]{35}", 41),
         ]
         .into_iter()
         .map(|(kind, re, max_len)| Probe { id: format!("secrets:{kind}").into(), kind: Kind::Re(Arc::new(Regex::new(re).expect("built-in regex"))), max_len })
@@ -150,7 +152,8 @@ impl CompiledRule {
                     p.name
                 ));
             }
-            let re = Regex::new(&p.regex)
+            let re = re2_ascii(&p.regex)
+                .and_then(|r| Regex::new(&r).map_err(|e| e.to_string()))
                 .map_err(|e| format!("dlp rule {name}: pattern {}: {e}", p.name))?;
             probes.push(Probe {
                 id: format!("pattern:{name}:{}", p.name).into(),
@@ -182,6 +185,13 @@ impl CompiledRule {
                 "dlp rule {name}: needs detectors, patterns or keywords"
             ));
         }
+        // The guarantee covers the finding that fires a rule; with N > 1 the
+        // findings before the Nth would already have been released.
+        if action == Action::Block && min_matches > 1 {
+            return Err(format!(
+                "dlp rule {name}: min_matches > 1 is for monitor rules (a block rule stops at its first finding)"
+            ));
+        }
         Ok(CompiledRule {
             name: name.to_string(),
             action,
@@ -191,7 +201,82 @@ impl CompiledRule {
     }
 }
 
-/// What to do with the bytes fed so far.
+/// A rule's regex with the meaning ptctl validated it with (Go's regexp,
+/// RE2): `\d`, `\w`, `\s`, `\b` and `\B` are ASCII there, Unicode in Rust's
+/// regex, where `\b` would see no boundary between は and AKIA… and `\d`
+/// would match full-width digits. Rewritten on the syntax tree (never on
+/// the text), everything else kept as written.
+fn re2_ascii(pattern: &str) -> Result<String, String> {
+    use regex_syntax::ast::{
+        parse::Parser, visit, Assertion, AssertionKind, Ast, ClassPerl, ClassPerlKind,
+        ClassSetItem, Visitor,
+    };
+    fn perl(c: &ClassPerl) -> &'static str {
+        // \x20, not a space: also right under (?x)
+        match (&c.kind, c.negated) {
+            (ClassPerlKind::Digit, false) => r"[0-9]",
+            (ClassPerlKind::Digit, true) => r"[^0-9]",
+            (ClassPerlKind::Word, false) => r"[0-9A-Za-z_]",
+            (ClassPerlKind::Word, true) => r"[^0-9A-Za-z_]",
+            (ClassPerlKind::Space, false) => r"[\t\n\f\r\x20]",
+            (ClassPerlKind::Space, true) => r"[^\t\n\f\r\x20]",
+        }
+    }
+    fn boundary(a: &Assertion) -> Option<&'static str> {
+        match a.kind {
+            AssertionKind::WordBoundary => Some(r"(?-u:\b)"),
+            AssertionKind::NotWordBoundary => Some(r"(?-u:\B)"),
+            _ => None,
+        }
+    }
+    struct Edits(Vec<(usize, usize, &'static str)>);
+    impl Visitor for Edits {
+        type Output = Vec<(usize, usize, &'static str)>;
+        type Err = std::convert::Infallible;
+        fn finish(self) -> Result<Self::Output, Self::Err> {
+            Ok(self.0)
+        }
+        fn visit_pre(&mut self, ast: &Ast) -> Result<(), Self::Err> {
+            match ast {
+                Ast::ClassPerl(c) => self
+                    .0
+                    .push((c.span.start.offset, c.span.end.offset, perl(c))),
+                Ast::Assertion(a) => {
+                    if let Some(r) = boundary(a) {
+                        self.0.push((a.span.start.offset, a.span.end.offset, r));
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<(), Self::Err> {
+            if let ClassSetItem::Perl(c) = item {
+                // a nested class: [a\d] -> [a[0-9]]
+                self.0
+                    .push((c.span.start.offset, c.span.end.offset, perl(c)));
+            }
+            Ok(())
+        }
+    }
+    let ast = Parser::new().parse(pattern).map_err(|e| e.to_string())?;
+    let mut edits = match visit(&ast, Edits(Vec::new())) {
+        Ok(e) => e,
+        Err(never) => match never {},
+    };
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(pattern.len() + 16 * edits.len());
+    let mut at = 0;
+    for (s, e, r) in edits {
+        out.push_str(&pattern[at..s]);
+        out.push_str(r);
+        at = e;
+    }
+    out.push_str(&pattern[at..]);
+    Ok(out)
+}
+
+/// What to do with the bytes fed so far./// What to do with the bytes fed so far.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
     /// Pass these bytes on (possibly none yet).
@@ -687,6 +772,66 @@ mod tests {
         assert!(!detects("secrets", "AKIAIOSFODNN7EXAMPL"), "too short");
     }
 
+    /// Secrets next to Japanese text: Unicode \b saw no boundary between
+    /// は/で and the key.
+    #[test]
+    fn secrets_next_to_japanese() {
+        for body in [
+            "key: AKIAIOSFODNN7EXAMPLE です",
+            "キーはAKIAIOSFODNN7EXAMPLEです",
+            "token: ghp_0123456789abcdefghijABCDEFGHIJ012345です",
+            "鍵ghp_0123456789abcdefghijABCDEFGHIJ012345",
+            "xoxb-0123456789-abcdefで",
+            "値AIzaSyA-0123456789abcdefghijklmnopqrstuで",
+        ] {
+            assert!(detects("secrets", body), "{body}");
+        }
+        assert!(
+            !detects("secrets", "XAKIAIOSFODNN7EXAMPLE"),
+            "still a boundary"
+        );
+        assert!(
+            !detects("secrets", "AKIAIOSFODNN7EXAMPLE1"),
+            "still a boundary"
+        );
+    }
+
+    /// A rule's own regex means what Go's regexp (which ptctl validates
+    /// with) makes of it: \b \B \d \w \s are ASCII.
+    #[test]
+    fn rule_regex_has_re2_meaning() {
+        for (pat, want) in [
+            (r"\bID-\d{4}\b", r"(?-u:\b)ID-[0-9]{4}(?-u:\b)"),
+            (
+                r"[\d\s]+\W\B",
+                r"[[0-9][\t\n\f\r\x20]]+[^0-9A-Za-z_](?-u:\B)",
+            ),
+            (r"\\d\pL[^\w]", r"\\d\pL[^[0-9A-Za-z_]]"),
+            (r"(?x) \d \s", r"(?x) [0-9] [\t\n\f\r\x20]"),
+            ("社外秘", "社外秘"),
+        ] {
+            assert_eq!(re2_ascii(pat).as_deref(), Ok(want), "{pat}");
+        }
+        let hit = |pat: &str, body: &str| {
+            let p = vec![Pattern {
+                name: "p".into(),
+                regex: pat.into(),
+                max_len: Some(64),
+            }];
+            let r = Arc::new(CompiledRule::compile("r", Action::Block, &[], &p, &[], 1).unwrap());
+            run(&mut Scanner::new(vec![r], false), body.as_bytes(), &[3])
+                .1
+                .is_some()
+        };
+        assert!(hit(r"\bID-\d{4}\b", "番号はID-1234です"));
+        assert!(
+            !hit(r"\d{4}", "１２３４"),
+            "full-width digits are not \\d in Go"
+        );
+        assert!(!hit(r"\w{3}", "日本語"), "\\w is ASCII in Go");
+        assert!(hit(r"(?x) ID \s \d", "ID 7"));
+    }
+
     #[test]
     fn patterns_and_keywords() {
         let p = vec![Pattern {
@@ -731,27 +876,37 @@ mod tests {
         assert!(CompiledRule::compile("bad", Action::Block, &[], &[], &[], 1).is_err());
     }
 
+    /// min_matches counts findings for monitor rules; a block rule with
+    /// more than one is refused (the first findings would already be out).
     #[test]
     fn min_matches() {
         let r = Arc::new(
-            CompiledRule::compile("bulk", Action::Block, &["credit_card".into()], &[], &[], 3)
-                .unwrap(),
+            CompiledRule::compile(
+                "bulk",
+                Action::Monitor,
+                &["credit_card".into()],
+                &[],
+                &[],
+                3,
+            )
+            .unwrap(),
         );
         let mut s = Scanner::new(vec![r.clone()], false);
-        assert_eq!(
-            run(&mut s, b"4111111111111111 4012888888881881", &[5]).1,
-            None
-        );
+        run(&mut s, b"4111111111111111 4012888888881881", &[5]);
+        assert!(s.fired().is_empty());
         let mut s = Scanner::new(vec![r], false);
+        let body = b"4111111111111111 4012888888881881 378282246310005";
         assert_eq!(
-            run(
-                &mut s,
-                b"4111111111111111 4012888888881881 378282246310005",
-                &[5]
-            )
-            .1
-            .as_deref(),
-            Some("bulk")
+            run(&mut s, body, &[5]),
+            (body.to_vec(), None),
+            "monitor passes all"
+        );
+        assert_eq!(s.fired(), vec![("bulk", Action::Monitor)]);
+        let e = CompiledRule::compile("b", Action::Block, &["credit_card".into()], &[], &[], 2)
+            .unwrap_err();
+        assert!(e.contains("monitor"), "{e}");
+        assert!(
+            CompiledRule::compile("b", Action::Block, &["credit_card".into()], &[], &[], 1).is_ok()
         );
     }
 

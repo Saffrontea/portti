@@ -23,6 +23,20 @@ func Write(w http.ResponseWriter, r *http.Request, p *policy.Policy, o *policy.O
 		return
 	}
 	path := r.URL.Query().Get("path")
+	if path != "" {
+		// as ptproxy evaluates it: canonical, query kept; refused paths are 400 there
+		raw, q, hasQ := strings.Cut(path, "?")
+		c, err := policy.CanonicalPath(raw)
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"host": policy.NormalizeHost(host), "path": path,
+				"action": "block", "rule": "bad-path", "error": err.Error(), "policy_version": p.Version})
+			return
+		}
+		if hasQ {
+			c += "?" + q
+		}
+		path = c
+	}
 	method := strings.ToUpper(r.URL.Query().Get("method"))
 	// Optional repeated header=name:value params, for testing request-header rules.
 	var headers map[string]string
