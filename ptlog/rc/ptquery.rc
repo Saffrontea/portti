@@ -1,0 +1,38 @@
+#!/bin/sh
+# PROVIDE: ptquery
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=ptquery
+rcvar=ptquery_enable
+load_rc_config $name
+: ${ptquery_enable:=NO}
+: ${ptquery_args:="--listen 10.0.0.7:6515 --root /var/db/ptlog/raw --data /var/db/ptquery --tls-cert /usr/local/etc/ptquery/tls/cert.pem --tls-key /usr/local/etc/ptquery/tls/key.pem"}
+: ${ptquery_log:=/var/log/ptquery.log}
+: ${ptquery_runas:=ptquery}   # not ${name}_user: rc.subr would already run daemon(8) as that user
+pidfile=/var/run/ptquery/${name}.pid
+procname=/usr/local/bin/ptquery
+command=/usr/sbin/daemon
+# daemon(8) switches to the user (-u) before writing the pidfile and opening
+# the log: both must be writable by that user
+command_args="-f -u ${ptquery_runas} -p ${pidfile} -o ${ptquery_log} -t ${name} ${procname} ${ptquery_args}"
+start_precmd="ptquery_prestart"
+ptquery_prestart()
+{
+	install -d -o ${ptquery_runas} /var/run/ptquery
+	touch ${ptquery_log} && chown ${ptquery_runas} ${ptquery_log}
+}
+# daemon(8) with -p: "stop" kills the child, and the supervisor exits a moment
+# later still holding the pidfile lock; a "start" in between fails with
+# "process already running". Wait (up to 5 s) for the supervisor to be gone.
+stop_postcmd="portti_wait_supervisor"
+portti_wait_supervisor()
+{
+	i=0
+	while pgrep -q -f "^daemon: ${name}\[" && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+}
+
+run_rc_command "$1"

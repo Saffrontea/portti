@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "default": "block",
+  "rules": [
+    { "name": "block-example", "action": "block", "hosts": ["example.com", "*.example.com"] }
+  ]
+}

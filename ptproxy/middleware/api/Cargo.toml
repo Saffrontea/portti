@@ -1,0 +1,9 @@
+[package]
+name = "ptproxy-mw"
+version = "0.1.0"
+edition = "2021"
+description = "ptproxy middleware API: hooks between policy and the origin"
+
+[dependencies]
+http = "1"
+bytes = "1"

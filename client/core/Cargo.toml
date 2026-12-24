@@ -1,0 +1,42 @@
+[package]
+name = "portti-client-core"
+version = "0.1.0"
+edition = "2021"
+description = "portti client core: enrollment/identity/session logic behind a small C ABI (JSON in, JSON out)"
+
+[lib]
+name = "portti_client_core"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+# rustls (no OpenSSL): the same core has to build for Windows, macOS, iOS, Android.
+# Crypto: aws-lc-rs (post-quantum key exchange; C sources built by `cc`, no cmake,
+# prebuilt NASM on Windows). No ring anywhere: ureq without its "tls" feature
+# (which forces rustls's ring provider); our rustls connector is plugged in (api.rs).
+ureq = { version = "2", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+getrandom = "0.2"
+base64 = "0.22"
+libc = "0.2"
+aws-lc-rs = "1"   # HMAC / SHA-256 for path probes (the provider rustls uses)
+# userspace WireGuard (feature "gotatun"): what netd uses where the kernel has none
+gotatun = { version = "0.11", default-features = false, features = ["aws-lc-rs", "device", "tun"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# path probes on Windows: raw sockets + SIO_RCVALL (the version already in the tree)
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
+
+[target.'cfg(unix)'.dependencies]
+socket2 = "0.6"
+
+[features]
+gotatun = ["dep:gotatun", "dep:tokio"]
+
+[profile.release]
+lto = "thin"
+panic = "unwind" # panics are caught at the FFI boundary

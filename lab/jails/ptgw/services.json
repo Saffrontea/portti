@@ -1,0 +1,13 @@
+{
+  "routes": {
+    "ptauth": { "host": "ptauth.portti.internal", "port": 8443 },
+    "ptorg": { "host": "ptorg.portti.internal", "port": 8090 }
+  },
+  "auth": {
+    "route": "ptauth",
+    "token_file": "/usr/local/etc/ptproxy/ptauth.token",
+    "portal_host": "login.portti",
+    "org_route": "ptorg",
+    "org_token_file": "/usr/local/etc/ptagent/ptorg.token"
+  }
+}

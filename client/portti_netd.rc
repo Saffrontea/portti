@@ -1,0 +1,37 @@
+#!/bin/sh
+# PROVIDE: portti_netd
+# REQUIRE: NETWORKING
+# BEFORE: portti_agent
+# KEYWORD: shutdown
+#
+# portti client, privileged half: WireGuard key + tunnel (re-applied at start).
+# portti_netd_enable="YES"
+. /etc/rc.subr
+
+name=portti_netd
+rcvar=portti_netd_enable
+load_rc_config $name
+: ${portti_netd_enable:=NO}
+: ${portti_netd_args:="--agent _portti"}
+: ${portti_netd_log:=/var/log/portti-netd.log}
+
+pidfile=/var/run/${name}.pid
+procname=/usr/local/sbin/portti-netd
+command=/usr/sbin/daemon
+command_args="-f -p ${pidfile} -o ${portti_netd_log} -t ${name} ${procname} ${portti_netd_args}"
+start_precmd="install -d -m 755 -o root -g wheel /var/run/portti"
+
+# daemon(8) with -p: "stop" kills the child, and the supervisor exits a moment
+# later still holding the pidfile lock; a "start" in between fails with
+# "process already running". Wait (up to 5 s) for the supervisor to be gone.
+stop_postcmd="portti_wait_supervisor"
+portti_wait_supervisor()
+{
+	i=0
+	while pgrep -q -f "^daemon: ${name}\[" && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+}
+
+run_rc_command "$1"

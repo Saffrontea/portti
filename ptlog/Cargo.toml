@@ -1,0 +1,22 @@
+[workspace]
+members = ["apitoken", "store", "serve", "logpush", "collector", "ptquery"]
+resolver = "2"
+
+[workspace.dependencies]
+ptlog-store = { path = "store" }
+ptlog-serve = { path = "serve" }
+portti-apitoken = { path = "apitoken" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+openssl = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio-openssl = "0.6"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+libc = "0.2"
+
+[profile.release]
+strip = true

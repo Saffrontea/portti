@@ -1,0 +1,11 @@
+[package]
+name = "logpush"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ptlog-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+openssl.workspace = true
+libc.workspace = true

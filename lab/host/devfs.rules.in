@@ -1,0 +1,18 @@
+# Lab devfs rulesets (source). Build: devfs-expand.awk turns this into the
+# flat /etc/devfs.rules (install-devfs-rules.sh). devfs(8) does not resolve an
+# include inside an included ruleset ("Include commands in the referenced
+# ruleset are not resolved"), so the includes here are expanded at build
+# time, recursively, against /etc/defaults/devfs.rules and this file.
+
+[devfsrules_ptgw=10]
+add include $devfsrules_jail_vnet
+add path 'bpf*' unhide          # pflog read by ptagent (tcpdump)
+
+[devfsrules_alice=11]
+add include $devfsrules_jail_vnet
+add path 'tun*' unhide          # userspace WireGuard (GotaTun)
+add path 'bpf*' unhide          # portti-netd same-port probes
+
+[devfsrules_dc1=12]
+add include $devfsrules_jail_vnet
+add path 'bpf*' unhide          # portti-netd same-port probes (dc1, dc2, carol)

@@ -1,0 +1,8 @@
+[package]
+name = "ptproxy-mw-dlp"
+version = "0.1.0"
+edition = "2021"
+description = "ptproxy DLP engine: streaming detectors for request bodies"
+
+[dependencies]
+regex = "1"

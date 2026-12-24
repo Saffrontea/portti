@@ -1,0 +1,48 @@
+# portti client, unprivileged half: identity, session keep-alive, enrollment,
+# the front ends' API (socket /run/portti/agent/agent.sock: root, _portti and
+# group portti). Asks portti-netd for anything privileged.
+# The Linux counterpart of portti_agent.rc. Options (e.g. --org-id ID) go in
+# /etc/default/portti-agent as PORTTI_AGENT_ARGS="...".
+[Unit]
+Description=portti client agent (unprivileged half)
+Requires=portti-netd.service
+After=portti-netd.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=_portti
+Group=portti
+EnvironmentFile=-/etc/default/portti-agent
+ExecStart=/usr/local/sbin/portti-agent --socket /run/portti/agent/agent.sock --netd /run/portti/netd.sock --state /var/lib/portti/agent/client.json --ca /usr/local/share/portti/portti-root.pem --group portti $PORTTI_AGENT_ARGS
+Restart=on-failure
+RestartSec=1
+RuntimeDirectory=portti/agent
+RuntimeDirectoryMode=0750
+StateDirectory=portti/agent
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

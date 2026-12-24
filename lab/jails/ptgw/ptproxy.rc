@@ -1,0 +1,40 @@
+#!/bin/sh
+# PROVIDE: ptproxy
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+#
+# ptproxy_enable="YES"
+# ptproxy_listen="10.1.0.1:3128"
+# ptproxy_transparent="10.1.0.1:3129"   # empty disables (pf rdr target)
+# ptproxy_transparent_quic="10.1.0.1:3129"  # UDP/443 rdr target (QUIC); empty disables
+# ptproxy_policy="/usr/local/etc/ptproxy/policy.json"
+# ptproxy_log="/var/log/ptproxy.log"
+# ptproxy_services="/usr/local/etc/ptproxy/services.json"  # routes + login portal; empty disables
+# ptproxy_portal_listen="10.0.0.2:443"   # the portal on a public address (connectors enroll there)
+
+. /etc/rc.subr
+
+name=ptproxy
+rcvar=ptproxy_enable
+load_rc_config $name
+
+: ${ptproxy_enable:=NO}
+: ${ptproxy_listen:=10.1.0.1:3128}
+: ${ptproxy_transparent=10.1.0.1:3129}
+: ${ptproxy_transparent_quic=10.1.0.1:3129}
+: ${ptproxy_client_ktls:=tls12}     # off | tls12 | full (experimental; README Notes: K4)
+: ${ptproxy_upstream_ktls:=tls12}
+: ${ptproxy_client_tls_max:=1.3}     # 1.2 | 1.3
+: ${ptproxy_upstream_tls_max:=1.3}
+: ${ptproxy_upstream_h3:=on}         # on | off: HTTP/3 to origins that offer it (Alt-Svc)
+: ${ptproxy_policy:=/usr/local/etc/ptproxy/policy.json}
+: ${ptproxy_log:=/var/log/ptproxy.log}
+: ${ptproxy_services=/usr/local/etc/ptproxy/services.json}
+: ${ptproxy_portal_listen=""}
+
+pidfile=/var/run/${name}.pid
+procname=/usr/local/bin/ptproxy
+command=/usr/sbin/daemon
+command_args="-f -p ${pidfile} -o ${ptproxy_log} -t ${name} ${procname} --listen ${ptproxy_listen} ${ptproxy_transparent:+--transparent ${ptproxy_transparent}} ${ptproxy_transparent_quic:+--transparent-quic ${ptproxy_transparent_quic}} --policy ${ptproxy_policy} --client-ktls ${ptproxy_client_ktls} --upstream-ktls ${ptproxy_upstream_ktls} --client-tls-max ${ptproxy_client_tls_max} --upstream-tls-max ${ptproxy_upstream_tls_max} --upstream-h3 ${ptproxy_upstream_h3} ${ptproxy_services:+--services ${ptproxy_services}} ${ptproxy_portal_listen:+--portal-listen ${ptproxy_portal_listen}}"
+
+run_rc_command "$1"

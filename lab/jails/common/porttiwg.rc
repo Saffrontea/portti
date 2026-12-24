@@ -1,0 +1,53 @@
+#!/bin/sh
+# PROVIDE: porttiwg
+# REQUIRE: NETWORKING
+# BEFORE: ptauth ptctl ptorg ptagent ptproxy
+# KEYWORD: shutdown
+#
+# Control-plane WireGuard mesh of ptgw, ptcp and ptorg (static: it carries the
+# agent's own links to ptctl and ptorg, so ptagent cannot be the one managing it).
+#
+# porttiwg_enable="YES"
+# porttiwg_addr="10.3.0.2/24"                       # this end
+# porttiwg_conf="/usr/local/etc/porttiwg/wg1.conf"    # wg(8) setconf format (0600, has the private key)
+# porttiwg_strong_es="YES"   # ptcp, ptorg: accept packets for the tunnel address only on the tunnel
+. /etc/rc.subr
+
+name=porttiwg
+rcvar=porttiwg_enable
+load_rc_config $name
+
+: ${porttiwg_enable:=NO}
+: ${porttiwg_if:=wg1}
+: ${porttiwg_conf:=/usr/local/etc/porttiwg/wg1.conf}
+: ${porttiwg_addr:=}
+: ${porttiwg_strong_es:=NO}
+
+start_cmd=porttiwg_start
+stop_cmd=porttiwg_stop
+status_cmd=porttiwg_status
+
+porttiwg_start()
+{
+	[ -n "$porttiwg_addr" ] || err 1 "porttiwg_addr is not set"
+	ifconfig $porttiwg_if >/dev/null 2>&1 || ifconfig wg create name $porttiwg_if >/dev/null
+	wg setconf $porttiwg_if $porttiwg_conf
+	ifconfig $porttiwg_if inet $porttiwg_addr
+	ifconfig $porttiwg_if up
+	if checkyesno porttiwg_strong_es; then
+		sysctl -q net.inet.ip.rfc1122_strong_es=1 >/dev/null
+	fi
+	echo "porttiwg: $porttiwg_if $porttiwg_addr"
+}
+
+porttiwg_stop()
+{
+	ifconfig $porttiwg_if destroy 2>/dev/null || true
+}
+
+porttiwg_status()
+{
+	wg show $porttiwg_if
+}
+
+run_rc_command "$1"

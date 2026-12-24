@@ -1,0 +1,47 @@
+#!/bin/sh
+# PROVIDE: portti_agent
+# REQUIRE: NETWORKING portti_netd
+# KEYWORD: shutdown
+#
+# portti client, unprivileged half: identity, session keep-alive, front-end API.
+# portti_agent_enable="YES"
+. /etc/rc.subr
+
+name=portti_agent
+rcvar=portti_agent_enable
+load_rc_config $name
+: ${portti_agent_enable:=NO}
+: ${portti_agent_runas:=_portti}   # not ${name}_user: rc.subr would already run daemon(8) as that user
+: ${portti_agent_args:=""}
+: ${portti_agent_log:=/var/log/portti-agent.log}
+
+# daemon(8) switches to the user (-u) before writing the pidfile and opening
+# the log: both must be writable by that user
+pidfile=/var/run/portti/agent/${name}.pid
+procname=/usr/local/sbin/portti-agent
+command=/usr/sbin/daemon
+command_args="-f -u ${portti_agent_runas} -p ${pidfile} -o ${portti_agent_log} -t ${name} ${procname} ${portti_agent_args}"
+start_precmd="portti_agent_prestart"
+
+portti_agent_prestart()
+{
+	install -d -m 755 -o root -g wheel /var/run/portti
+	install -d -m 750 -o ${portti_agent_runas} -g portti /var/run/portti/agent
+	install -d -m 700 -o ${portti_agent_runas} /var/db/portti/agent
+	touch ${portti_agent_log} && chown ${portti_agent_runas} ${portti_agent_log}
+}
+
+# daemon(8) with -p: "stop" kills the child, and the supervisor exits a moment
+# later still holding the pidfile lock; a "start" in between fails with
+# "process already running". Wait (up to 5 s) for the supervisor to be gone.
+stop_postcmd="portti_wait_supervisor"
+portti_wait_supervisor()
+{
+	i=0
+	while pgrep -q -f "^daemon: ${name}\[" && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+}
+
+run_rc_command "$1"

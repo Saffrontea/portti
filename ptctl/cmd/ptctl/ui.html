@@ -1,0 +1,669 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ptctl — operator console</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #5f6b7a; --line: #dde2e8;
+  --accent: #2f6feb; --allow: #1a7f37; --block: #cf222e; --warn: #9a6700; --code: #f0f2f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1216; --panel: #171b21; --text: #e6e9ee; --muted: #9aa4b2; --line: #2a313b;
+    --accent: #6ea0ff; --allow: #4ac26b; --block: #ff6b6b; --warn: #d4a72c; --code: #11151a;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 16px; margin: 0 8px 0 0; }
+header .grow { flex: 1; }
+main { display: grid; gap: 16px; padding: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
+section.wide { grid-column: 1 / -1; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
+textarea { width: 100%; min-height: 260px; font: 12px/1.45 ui-monospace, monospace; background: var(--code); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 8px; resize: vertical; }
+input, select, button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+button { cursor: pointer; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.msg { font-size: 13px; color: var(--muted); }
+.msg.err { color: var(--block); }
+.msg.ok { color: var(--allow); }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; }
+.pill { display: inline-block; padding: 0 6px; border-radius: 10px; font-size: 12px; border: 1px solid currentColor; }
+.allow { color: var(--allow); } .block { color: var(--block); } .error, .warn { color: var(--warn); }
+.kpis { display: flex; flex-wrap: wrap; gap: 16px; }
+.kpi b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+.kpi span { color: var(--muted); font-size: 12px; }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-top: 10px; }
+.hidden { display: none !important; }
+code { font: 12px ui-monospace, monospace; }
+pre.box { white-space: pre-wrap; word-break: break-all; background: var(--code); padding: 8px; border-radius: 6px; margin: 8px 0 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ptctl — operator</h1>
+  <span id="pv" class="msg">frame —</span>
+  <span id="who" class="msg"></span>
+  <span class="grow"></span>
+  <span id="loginForms">
+    <input id="loginUser" placeholder="operator" size="12" autocomplete="username">
+    <input id="loginPass" type="password" placeholder="password" size="14" autocomplete="current-password">
+    <button id="login">log in</button>
+    <span class="msg">or API token</span>
+    <input id="token" type="password" size="14" autocomplete="off">
+    <button id="saveToken">set</button>
+  </span>
+  <button id="logout" class="hidden">log out</button>
+  <span id="authMsg" class="msg"></span>
+</header>
+<main>
+  <section id="acceptSection" class="wide hidden">
+    <h2>Join as an operator — the invitation you were given</h2>
+    <div class="row">
+      <input id="accName" placeholder="your operator name" size="14" autocomplete="username">
+      <input id="accCode" placeholder="invitation code (zop_…)" size="30" autocomplete="off">
+      <input id="accPass" type="password" placeholder="password (12+ chars)" size="18" autocomplete="new-password">
+      <button id="accept">join</button>
+      <span id="accMsg" class="msg"></span>
+    </div>
+  </section>
+
+  <section id="orgsSection" class="wide hidden">
+    <h2>Orgs</h2>
+    <div class="scroll"><table id="orgs"><thead><tr><th>name</th><th>id</th><th>login domain</th><th>state</th><th>fib</th><th>tunnel</th><th>endpoint</th><th>applied (per gateway)</th><th>invitation</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="row">
+      <input id="newOrgName" placeholder="name (display; need not be unique)" size="26">
+      <input id="newOrgDomain" placeholder="login domain (optional, unique)" size="24">
+      <button id="addOrg">Create org</button>
+      <span id="orgMsg" class="msg"></span>
+    </div>
+    <pre id="inviteBox" class="msg box hidden"></pre>
+    <p class="msg">Creating an org allocates its FIB and tunnel and deploys them to the gateways; its first admin joins with the invitation. What is inside an org (users, devices, rules) is the org's own, in the org console: not here.</p>
+  </section>
+
+  <section id="topSection" class="hidden">
+    <h2>Top level (traffic of no org, shared infrastructure)</h2>
+    <textarea id="policy" spellcheck="false"></textarea>
+    <div class="row">
+      <button class="primary" id="save">Save (new frame version)</button>
+      <button id="reload">Reload</button>
+      <span id="policyMsg" class="msg"></span>
+    </div>
+    <div class="row">
+      <input id="testHost" placeholder="host to test (no org)" size="24">
+      <button id="test">Test</button>
+      <span id="testMsg" class="msg"></span>
+    </div>
+  </section>
+
+  <section id="catSection" class="wide hidden">
+    <h2>URL categories</h2>
+    <p class="msg" id="catInfo"></p>
+    <div class="row">
+      <input id="catHost" placeholder="host to look up (top level)" size="28">
+      <button id="catLookup">Look up</button>
+      <span id="catLookupMsg" class="msg"></span>
+    </div>
+    <div class="scroll"><table id="cats"><thead><tr><th>id</th><th>name</th><th>UT1 lists</th><th class="num">feed hosts</th><th class="num">entries</th><th class="num">nodes</th><th class="num">size</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div id="browse" class="hidden" style="margin-top:12px">
+      <div class="row">
+        <strong id="browseTitle"></strong>
+        <input id="browseUnder" placeholder="under (e.g. example.com; empty = all)" size="28">
+        <button id="browseGo">Show</button>
+        <span id="browseMsg" class="msg"></span>
+      </div>
+      <div class="scroll"><table id="browseTable"><thead><tr><th>host (and below)</th><th id="browseCol"></th></tr></thead><tbody></tbody></table></div>
+      <div class="row"><button id="browseMore" class="hidden">More</button></div>
+    </div>
+    <h2 style="margin-top:16px">Global corrections</h2>
+    <p class="msg">[{"host": "example.com", "categories": ["news"]}] — the host and everything below it is in exactly these categories (empty = none), for every org. Saving rebuilds the database.</p>
+    <textarea id="catCorr" spellcheck="false" style="min-height:8em"></textarea>
+    <div class="row">
+      <button class="primary" id="saveCorr">Save corrections</button>
+      <span class="msg">feed (UT1 blacklists.tar.gz):</span>
+      <input id="catFeed" type="file" accept=".gz,.tgz,application/gzip">
+      <button id="uploadFeed">Upload and rebuild</button>
+      <span id="catMsg" class="msg"></span>
+    </div>
+    <p class="msg">Rules name categories by id: {"name": "no-gambling", "action": "block", "categories": ["gambling"], "except": [{"hosts": ["lotto.example"]}]}, or "action": "warn" (a page to continue past; "warn_ttl" seconds). Per ruleset: custom_categories, recategorize, site_aliases; tls_inspection.bypass_categories / inspect_categories.</p>
+  </section>
+
+  <section id="statusSection" class="hidden">
+    <h2>Agents</h2>
+    <div class="scroll"><table id="agents"><thead><tr><th>id</th><th>frame</th><th>sync</th><th>generation</th><th>firewall</th><th>orgs refused</th><th>org tunnel keys</th><th>FIBs (orgs fit)</th><th>last seen</th></tr></thead><tbody></tbody></table></div>
+    <h2 style="margin-top:16px">Stats (in-memory window)</h2>
+    <div class="kpis" id="kpis"></div>
+    <div class="cols">
+      <div><h2>Top blocked</h2><table id="topBlocked"><tbody></tbody></table></div>
+      <div><h2>Top hosts</h2><table id="topHosts"><tbody></tbody></table></div>
+      <div><h2>Top users</h2><table id="topUsers"><tbody></tbody></table></div>
+    </div>
+  </section>
+
+  <section id="tokSection" class="wide hidden">
+    <h2>API tokens — every credential of ptctl's and ptauth's APIs</h2>
+    <div class="row" style="margin-top:0">
+      <select id="tokSvc"><option value="ptctl">ptctl</option><option value="ptauth">ptauth</option></select>
+      <input id="tokName" placeholder="name: who or what holds it" size="26">
+      <select id="tokRole"></select>
+      <input id="tokDays" type="number" min="1" placeholder="expires in days (empty: never)" size="12" style="width:13em">
+      <button id="tokIssue">issue</button> <button id="reloadTok">reload</button>
+      <span id="tokMsg" class="msg"></span>
+    </div>
+    <div id="tokSecretRow" class="row hidden"><span class="msg">shown once — copy it now:</span> <input id="tokSecret" readonly size="72"> <button id="tokHide">done</button></div>
+    <div class="scroll"><table id="tokens"><thead><tr>
+      <th>service</th><th>id</th><th>name</th><th>role</th><th>created</th><th>by</th><th>expires</th><th>last used</th><th></th>
+    </tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section id="opsSection" class="wide hidden">
+    <h2>Operators — the people of the operator plane</h2>
+    <div class="scroll"><table id="operators"><thead><tr><th>name</th><th>id</th><th>credentials</th><th class="num">sessions</th><th>added</th><th>by</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="row">
+      <input id="opName" placeholder="name of the person to invite" size="20">
+      <button id="opInvite">invite</button>
+      <span id="opMsg" class="msg"></span>
+    </div>
+    <pre id="opBox" class="msg box hidden"></pre>
+  </section>
+
+  <section id="auditSection" class="wide hidden">
+    <h2>Audit log — who changed what</h2>
+    <div class="row" style="margin-top:0"><button id="reloadAudit">reload</button> <button id="olderAudit" class="hidden">older</button> <span id="auditMsg" class="msg"></span></div>
+    <div class="scroll"><table id="audit"><thead><tr>
+      <th class="num">#</th><th>time</th><th>who</th><th>from</th><th>org</th><th>action</th><th>target</th><th class="num">status</th><th>frame</th><th>what changed</th>
+    </tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section id="logSection" class="wide hidden">
+    <h2>Access log</h2>
+    <div class="row" style="margin-top:0">
+      <select id="fType"><option value="access">proxy</option><option value="fw">firewall</option><option value="all">all</option></select>
+      <select id="fAction"><option value="">all decisions</option><option>allow</option><option>block</option><option>auth</option><option>portal</option><option>fallback</option></select>
+      <select id="fView"><option value="">all records</option><option value="proxy_fault">proxy fault</option><option value="origin_fault">origin / network fault</option><option value="enforced">enforced</option><option value="client_abandoned">client abandoned</option><option value="client_broken">client broken</option><option value="user_impact">user impact</option></select>
+      <input id="fText" placeholder="filter host / client / user" size="24">
+      <label class="msg"><input type="checkbox" id="auto" checked> auto refresh</label>
+      <span id="logMsg" class="msg"></span>
+    </div>
+    <div class="scroll"><table id="logs"><thead><tr>
+      <th>time</th><th>org</th><th>mode</th><th>client</th><th>user</th><th>method</th><th>host</th><th>path</th><th>tls</th><th>decision</th><th>rule</th><th>pv</th><th class="num">status</th><th>ended by</th><th class="num">up</th><th class="num">down</th><th class="num">ms</th>
+    </tr></thead><tbody></tbody></table></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+// An operator: logged in (a session cookie ptctl keeps; this page holds no
+// token) or, for scripts and the first setup, an admin API token kept for
+// this tab only.
+let auth = { token: "", user: "" };
+try { auth = JSON.parse(sessionStorage.getItem("ptctl.auth")) || auth; } catch (e) {}
+auth.user = "";
+let topEtag = "";
+
+function saveAuth() { try { sessionStorage.setItem("ptctl.auth", JSON.stringify(auth)); } catch (e) {} }
+
+async function api(path, opts = {}) {
+  const headers = Object.assign(auth.token ? { Authorization: "Bearer " + auth.token } : { "X-Portti-CSRF": "1" }, opts.headers || {});
+  const res = await fetch(path, Object.assign({ credentials: "same-origin" }, opts, { headers }));
+  if (res.status === 401 && auth.user) { auth.user = ""; layout(); }
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch (e) { body = text; }
+  if (!res.ok) throw new Error((body && body.error) || res.status + " " + res.statusText);
+  return { body, res };
+}
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function button(text, fn) { const b = el("button", text); b.onclick = fn; return b; }
+function pill(action) { return el("span", action || "-", "pill " + (action || "")); }
+function fmtTime(ms) { return ms ? new Date(ms).toLocaleTimeString() : "-"; }
+function fmtBytes(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + "M" : n >= 1024 ? (n / 1024).toFixed(1) + "k" : String(n || 0); }
+function setMsg(id, text, kind) { const m = $(id); m.textContent = text; m.className = "msg " + (kind || ""); }
+function show(id, on) { $(id).classList.toggle("hidden", !on); }
+
+function layout() {
+  const signed = !!auth.token || !!auth.user;
+  show("loginForms", !signed); show("logout", signed); show("acceptSection", !signed);
+  for (const id of ["orgsSection", "topSection", "statusSection", "catSection", "logSection", "auditSection", "tokSection", "opsSection"]) show(id, signed);
+  $("who").textContent = auth.user ? "operator " + auth.user : auth.token ? "API token" : "";
+}
+
+$("saveToken").onclick = () => {
+  auth = { token: $("token").value.trim(), user: "" };
+  $("token").value = "";
+  saveAuth(); start();
+};
+$("login").onclick = async () => {
+  try {
+    const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user: $("loginUser").value.trim(), password: $("loginPass").value }) });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || res.status);
+    $("loginPass").value = "";
+    auth = { token: "", user: body.user }; saveAuth(); setMsg("authMsg", ""); start();
+  } catch (e) { setMsg("authMsg", e.message, "err"); }
+};
+$("loginPass").onkeydown = (e) => { if (e.key === "Enter") $("login").onclick(); };
+$("accept").onclick = async () => {
+  try {
+    const res = await fetch("/api/operators/accept", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: $("accName").value.trim(), code: $("accCode").value.trim(), password: $("accPass").value }) });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || res.status);
+    $("accCode").value = ""; $("accPass").value = "";
+    $("loginUser").value = body.name;
+    setMsg("accMsg", "you are operator " + body.name + ": log in above", "ok");
+  } catch (e) { setMsg("accMsg", e.message, "err"); }
+};
+$("logout").onclick = async () => {
+  if (!auth.token) { try { await fetch("/api/logout", { method: "POST", headers: { "X-Portti-CSRF": "1" } }); } catch (e) {} }
+  auth = { token: "", user: "" }; saveAuth(); layout();
+};
+
+// ---- operators ----
+async function loadOperators() {
+  try {
+    const { body } = await api("/api/operators");
+    $("operators").tBodies[0].replaceChildren(...body.operators.map((o) => {
+      const tr = el("tr");
+      const act = el("td");
+      act.append(button("remove", async () => {
+        if (!confirm("remove operator " + o.name + "? Their sessions end and they can no longer log in.")) return;
+        try { await api("/api/operators/" + o.id, { method: "DELETE" }); setMsg("opMsg", "removed " + o.name, "ok"); loadOperators(); loadAudit(false); }
+        catch (e) { setMsg("opMsg", e.message, "err"); }
+      }));
+      tr.append(el("td", o.name), el("td", o.id), el("td", (o.methods || []).join(", ") || "-"), el("td", String(o.sessions || 0), "num"),
+        el("td", new Date(o.created_at).toLocaleString()), el("td", o.created_by), act);
+      return tr;
+    }), ...body.invites.map((i) => {
+      const tr = el("tr");
+      const act = el("td");
+      act.append(button("withdraw", async () => {
+        try { await api("/api/operators/invites/" + encodeURIComponent(i.name), { method: "DELETE" }); loadOperators(); loadAudit(false); }
+        catch (e) { setMsg("opMsg", e.message, "err"); }
+      }));
+      tr.append(el("td", i.name), el("td", "(invited)"), el("td", "until " + new Date(i.expires_at).toLocaleString()), el("td", ""), el("td", ""), el("td", i.created_by), act);
+      return tr;
+    }));
+  } catch (e) { setMsg("opMsg", e.message, "err"); }
+}
+$("opInvite").onclick = async () => {
+  show("opBox", false);
+  try {
+    const { body } = await api("/api/operators/invite", { method: "POST", body: JSON.stringify({ name: $("opName").value.trim() }), headers: { "Content-Type": "application/json" } });
+    $("opBox").textContent = "invitation for operator " + body.name + " (shown once; until " + new Date(body.expires_at).toLocaleString() + "):\n" + body.code +
+      "\n\nThey open this console, choose a password under \"Join as an operator\" and log in.";
+    show("opBox", true); $("opName").value = "";
+    loadOperators(); loadAudit(false);
+  } catch (e) { setMsg("opMsg", e.message, "err"); }
+};
+
+// ---- orgs: the registry (lifecycle only) ----
+async function loadOrgs() {
+  try {
+    const { body } = await api("/api/orgs");
+    $("orgs").tBodies[0].replaceChildren(...(body || []).map((o) => {
+      const tr = el("tr");
+      const act = el("td");
+      const susp = o.state === "suspended";
+      act.append(
+        button("rename", () => { const n = prompt("display name of " + o.id, o.name); if (n) orgCall("PUT", "/api/orgs/" + o.id, { name: n }); }), " ",
+        button("login domain", () => { const d = prompt("login domain of " + o.name + " (empty = none)", o.login_domain || ""); if (d !== null) orgCall("PUT", "/api/orgs/" + o.id, { login_domain: d.trim() }); }), " ",
+        button(susp ? "resume" : "suspend", () => { if (susp || confirm("suspend " + o.name + "? Its traffic is blocked until resumed; its settings are kept.")) orgCall("PUT", "/api/orgs/" + o.id, { state: susp ? "active" : "suspended" }); }), " ",
+        button("invite", () => orgCall("POST", "/api/orgs/" + o.id + "/invite")), " ",
+        button("delete", () => { if (confirm("delete org " + o.name + " (" + o.id + ")? The gateways tear it down and its users and settings are removed.")) orgCall("DELETE", "/api/orgs/" + o.id); }));
+      const tun = o.wireguard && o.wireguard.net ? o.wireguard.ifname + " " + o.wireguard.net + " :" + o.wireguard.port : "-";
+      const applied = Object.entries(o.applied || {}).map(([gw, a]) => gw + " v" + a.version + (a.rejected ? " (refused v" + a.rejected + ")" : "")).join(", ") || "-";
+      tr.append(el("td", o.name), el("td", o.id), el("td", o.login_domain || "-"), el("td", o.state, susp ? "block" : "allow"), el("td", String(o.fib)),
+        el("td", tun), el("td", o.endpoint || "-"), el("td", applied), el("td", o.invite_expires_at ? "open until " + new Date(o.invite_expires_at).toLocaleString() : "-"), act);
+      return tr;
+    }));
+  } catch (e) { setMsg("orgMsg", e.message, "err"); }
+}
+function showInvite(org, inv) {
+  $("inviteBox").textContent = "invitation for the first admin of " + org + " (shown once; until " + new Date(inv.expires_at).toLocaleString() + "):\n" +
+    "org id " + org + "\ncode   " + inv.code + "\n\nThe invitee opens the org console and accepts it there; it works only while the org has no admin.";
+  show("inviteBox", true);
+}
+async function orgCall(method, path, body) {
+  show("inviteBox", false);
+  try {
+    const { body: res } = await api(path, { method, body: body ? JSON.stringify(body) : undefined, headers: body ? { "Content-Type": "application/json" } : {} });
+    setMsg("orgMsg", res && res.frame_version ? "ok — frame v" + res.frame_version : "ok", "ok");
+    if (res && res.result && res.result.invite) showInvite(res.result.org.id, res.result.invite);
+    if (res && res.code) showInvite(res.org_id, res);
+    loadOrgs(); loadTop(); loadAudit(false);
+  } catch (e) { setMsg("orgMsg", e.message, "err"); }
+}
+$("addOrg").onclick = () => {
+  const name = $("newOrgName").value.trim();
+  if (!name) return;
+  const body = { name };
+  if ($("newOrgDomain").value.trim()) body.login_domain = $("newOrgDomain").value.trim();
+  orgCall("POST", "/api/orgs", body);
+  $("newOrgName").value = ""; $("newOrgDomain").value = "";
+};
+
+// ---- top level ----
+async function loadTop() {
+  try {
+    const { body, res } = await api("/api/frame");
+    topEtag = res.headers.get("ETag") || "";
+    const { version, orgs: _, ...rest } = body;
+    $("policy").value = JSON.stringify(rest, null, 2);
+    $("pv").textContent = "frame v" + version;
+    setMsg("policyMsg", "loaded v" + version);
+  } catch (e) { setMsg("policyMsg", e.message, "err"); }
+}
+$("save").onclick = async () => {
+  let parsed;
+  try { parsed = JSON.parse($("policy").value); } catch (e) { setMsg("policyMsg", "JSON: " + e.message, "err"); return; }
+  delete parsed.version;
+  try {
+    const { body } = await api("/api/frame/top", { method: "PUT", body: JSON.stringify(parsed), headers: { "Content-Type": "application/json", "If-Match": topEtag } });
+    setMsg("policyMsg", "saved as frame v" + body.frame_version + " — agents pick it up within a few seconds", "ok");
+    loadTop(); loadAudit(false);
+  } catch (e) { setMsg("policyMsg", e.message, "err"); }
+};
+$("reload").onclick = loadTop;
+async function testHost() {
+  const h = $("testHost").value.trim();
+  if (!h) return;
+  try {
+    const { body } = await api("/api/frame/test?" + new URLSearchParams({ host: h }));
+    const m = $("testMsg");
+    m.textContent = ""; m.className = "msg";
+    m.append(pill(body.action), " " + body.host + " — rule " + body.rule + ", tls " + body.tls +
+      ((body.categories || []).length ? " — categories " + body.categories.join(", ") : ""));
+  } catch (e) { setMsg("testMsg", e.message, "err"); }
+}
+$("test").onclick = testHost;
+$("testHost").onkeydown = (e) => { if (e.key === "Enter") testHost(); };
+
+// ---- URL categories ----
+async function loadCats() {
+  try {
+    const { body } = await api("/api/categories");
+    const db = body.db, st = body.storage;
+    $("catInfo").textContent = (db ? "database " + db.version + " (feed " + db.feed_sha256.slice(0, 12) + ", " + db.corrections + " corrections" +
+      (db.unmapped && db.unmapped.length ? ", unmapped UT1 lists: " + db.unmapped.join(", ") : "") + ")" +
+      (st ? " — here: " + st.storage + ", heap budget " + fmtBytes(st.budget && st.budget.bytes) : "") : "no database yet: upload a feed") + ". " + body.attribution;
+    const tb = $("cats").querySelector("tbody"); tb.textContent = "";
+    for (const c of body.taxonomy) {
+      const i = db && db.categories[c.id];
+      const tr = el("tr");
+      tr.append(el("td", c.id), el("td", c.name), el("td", (c.ut1 || []).join(", ") || "-"),
+        el("td", i ? String(i.feed_hosts) : "-", "num"), el("td", i ? String(i.entries) : "-", "num"), el("td", i ? String(i.nodes) : "-", "num"), el("td", i ? fmtBytes(i.bytes) : "-", "num"));
+      const acts = el("td");
+      if (i && c.id !== "uncategorized") acts.append(button("entries", () => browseCat(c.id, "entries")), " ", button("changes", () => browseCat(c.id, "diff")));
+      tr.append(acts);
+      tb.append(tr);
+    }
+    const { body: corr } = await api("/api/categories/corrections");
+    $("catCorr").value = JSON.stringify(corr, null, 2);
+  } catch (e) { setMsg("catMsg", e.message, "err"); }
+}
+async function lookupCat() {
+  const h = $("catHost").value.trim();
+  if (!h) return;
+  try {
+    const { body } = await api("/api/categories/lookup?" + new URLSearchParams({ host: h }));
+    setMsg("catLookupMsg", body.host + ": " + ((body.categories || []).join(", ") || "-") + (body.names && body.names.length > 1 ? " (site: " + body.names.join(", ") + ")" : "") +
+      ((body.missing || []).length ? " — no database for " + body.missing.length + " categories" : ""));
+  } catch (e) { setMsg("catLookupMsg", e.message, "err"); }
+}
+// Browsing a category: its explicit entries (current version) or what
+// changed since the previous version, a page at a time (next = resume point).
+let browse = { id: "", kind: "", next: null };
+function browseCat(id, kind) {
+  browse = { id, kind, next: null };
+  $("browseTitle").textContent = id + (kind === "diff" ? ": changes since the previous version" : ": entries");
+  $("browseCol").textContent = kind === "diff" ? "was → now" : "";
+  show("browse", true);
+  browsePage(true);
+}
+async function browsePage(first) {
+  const tb = $("browseTable").querySelector("tbody");
+  if (first) { tb.textContent = ""; browse.next = null; }
+  const q = { under: $("browseUnder").value.trim(), limit: "200" };
+  try {
+    // a diff page scans a bounded number of entries; keep going while it
+    // finds nothing (each request lets go of the database in between)
+    let body, rows;
+    for (let i = 0; i < 50; i++) {
+      if (browse.next) q.after = browse.next;
+      ({ body } = await api("/api/categories/" + encodeURIComponent(browse.id) + "/" + browse.kind + "?" + new URLSearchParams(q)));
+      rows = browse.kind === "diff" ? body.changes : body.entries;
+      browse.next = body.next;
+      if (rows.length || !body.next) break;
+    }
+    for (const r of rows) {
+      const tr = el("tr");
+      tr.append(el("td", r.host), browse.kind === "diff" ? el("td", (r.was ? "in" : "out") + " → " + (r.now ? "in" : "out")) : el("td", r.in ? "in" : "exception (out)"));
+      tb.append(tr);
+    }
+    browse.next = body.next;
+    show("browseMore", !!body.next);
+    const n = tb.children.length;
+    setMsg("browseMsg", browse.kind === "diff" ? n + " changes shown (" + body.from + " → " + body.to + (body.next ? "; more to scan" : "") + ")" :
+      n + " entries shown (version " + body.version + ")");
+  } catch (e) { setMsg("browseMsg", e.message, "err"); show("browseMore", false); }
+}
+$("browseGo").onclick = () => browsePage(true);
+$("browseUnder").onkeydown = (e) => { if (e.key === "Enter") browsePage(true); };
+$("browseMore").onclick = () => browsePage(false);
+$("catLookup").onclick = lookupCat;
+$("catHost").onkeydown = (e) => { if (e.key === "Enter") lookupCat(); };
+$("saveCorr").onclick = async () => {
+  let parsed;
+  try { parsed = JSON.parse($("catCorr").value); } catch (e) { setMsg("catMsg", "JSON: " + e.message, "err"); return; }
+  try {
+    setMsg("catMsg", "rebuilding…");
+    const { body } = await api("/api/categories/corrections", { method: "PUT", body: JSON.stringify(parsed), headers: { "Content-Type": "application/json" } });
+    setMsg("catMsg", body.version ? "database " + body.version + " — gateways pick it up within a few seconds" : "saved (built with the first feed)", "ok");
+    loadCats();
+  } catch (e) { setMsg("catMsg", e.message, "err"); }
+};
+$("uploadFeed").onclick = async () => {
+  const f = $("catFeed").files[0];
+  if (!f) { setMsg("catMsg", "choose a blacklists.tar.gz first", "err"); return; }
+  try {
+    setMsg("catMsg", "uploading and building " + fmtBytes(f.size) + "…");
+    const { body } = await api("/api/categories/feed", { method: "PUT", body: f, headers: { "Content-Type": "application/gzip" } });
+    setMsg("catMsg", "database " + body.version + " built", "ok");
+    loadCats();
+  } catch (e) { setMsg("catMsg", e.message, "err"); }
+};
+
+// ---- status and logs ----
+function fillCounts(tableId, rows) {
+  const tb = $(tableId).tBodies[0];
+  tb.replaceChildren(...(rows.length ? rows : [{ key: "—", count: "" }]).map((r) => {
+    const tr = el("tr");
+    tr.append(el("td", r.key), el("td", String(r.count), "num"));
+    return tr;
+  }));
+}
+// One shape for the table: ptproxy access records (LOGGING.md: summary plus
+// client / proxy / origin parts) and firewall lines (flat).
+function row(l) {
+  const base = { ts_ms: l.ts_ms, org: l.org, mode: l.mode, user: l.user, host: l.host || "", path: l.path, status: l.status,
+    bytes_up: l.bytes_up, bytes_down: l.bytes_down, duration_ms: l.duration_ms };
+  if (l.type !== "access" || !l.kind) {
+    return { ...base, addr: l.client, method: l.method, port: l.port, tls: l.tls, decision: l.action, rule: l.rule, pv: l.policy_version, message: l.error };
+  }
+  const c = l.client || {}, p = l.proxy || {}, o = l.origin || {};
+  const what = l.kind === "request" ? (c.method || "") : l.kind + (l.phase ? " " + l.phase : "") + (c.proto ? " " + c.proto : "");
+  const ended = l.ended_by ? l.ended_by + (l.ended_by === "client" && c.end ? " (" + c.end + ")" : l.ended_by === "origin" && (o.end || o.connect) ? " (" + (o.end || o.connect) + ")" : "") : "";
+  return { ...base, addr: l.client_addr, method: what, port: o.port, tls: p.tls === "none" ? "" : p.tls, decision: l.decision, rule: p.rule,
+    pv: p.policy_version, ended, message: p.message };
+}
+async function refresh() {
+  if (!auth.token && !auth.user) return;
+  const q = new URLSearchParams({ limit: 200, type: $("fType").value, action: $("fAction").value, view: $("fView").value, q: $("fText").value.trim() });
+  try {
+    const logs = await api("/api/logs?" + q);
+    {
+      const [agents, stats] = await Promise.all([api("/api/agents"), api("/api/stats")]);
+      const a = agents.body;
+      $("agents").tBodies[0].replaceChildren(...a.agents.map((x) => {
+        const tr = el("tr");
+        const r = x.report || {};
+        const sync = el("span", x.stale ? "stale" : x.in_sync ? "in sync" : "behind", "pill " + (x.stale ? "warn" : x.in_sync ? "allow" : "block"));
+        const td = el("td"); td.append(sync);
+        if (r.frame_error || r.contents_error) td.title = [r.frame_error, r.contents_error].filter(Boolean).join("; ");
+        const fwc = el("td", r.fw_error ? "error" : "gen " + (r.fw_generation || 0), r.fw_error ? "block" : (r.fw_generation === r.generation ? "allow" : "warn"));
+        if (r.fw_error) fwc.title = r.fw_error;
+        tr.append(el("td", x.id), el("td", "v" + (r.frame_applied || 0) + " / v" + a.frame_version), td, el("td", String(r.generation || 0)), fwc,
+          el("td", (r.rejected || []).map((j) => j.org + " v" + j.version).join(", ") || "-"),
+          el("td", String(Object.keys(r.wg_public_keys || {}).length)), el("td", r.fibs ? r.fibs + " (" + (r.fibs - 1) + ")" : "-"),
+          el("td", new Date(x.last_seen).toLocaleTimeString()));
+        return tr;
+      }));
+      const s = stats.body;
+      const kp = $("kpis");
+      kp.replaceChildren();
+      const d0 = s.by_decision || {}, v0 = s.views || {};
+      for (const [label, val, cls] of [["requests", s.window_entries, ""], ["allowed", d0.allow || 0, "allow"], ["blocked", d0.block || 0, "block"],
+          ["proxy faults", v0.proxy_fault || 0, "error"], ["origin faults", v0.origin_fault || 0, "warn"], ["user impact", v0.user_impact || 0, "warn"], ["abandoned by client", v0.client_abandoned || 0, ""]]) {
+        const d = el("div", undefined, "kpi");
+        d.append(el("b", String(val), cls), el("span", label));
+        kp.append(d);
+      }
+      fillCounts("topBlocked", s.top_blocked_hosts);
+      fillCounts("topHosts", s.top_hosts);
+      fillCounts("topUsers", s.top_users || []);
+    }
+    $("logs").tBodies[0].replaceChildren(...logs.body.map((raw) => {
+      const l = row(raw);
+      const tr = el("tr");
+      const act = el("td"); act.append(pill(l.decision || "-"));
+      tr.append(el("td", fmtTime(l.ts_ms)), el("td", l.org || "-"), el("td", l.mode || "explicit"), el("td", l.addr || "-"), el("td", l.user || "-"), el("td", l.method), el("td", l.host + (l.port ? ":" + l.port : "")), el("td", l.path || ""), el("td", l.tls || ""), act,
+        el("td", l.rule || "-"), el("td", l.pv ? "v" + l.pv : "-"), el("td", String(l.status ?? "-"), "num"), el("td", l.ended || ""),
+        el("td", fmtBytes(l.bytes_up), "num"), el("td", fmtBytes(l.bytes_down), "num"), el("td", String(l.duration_ms ?? "-"), "num"));
+      if (l.message) tr.title = l.message;
+      return tr;
+    }));
+    setMsg("logMsg", "updated " + new Date().toLocaleTimeString());
+  } catch (e) { setMsg("logMsg", e.message, "err"); }
+}
+// ---- audit log ----
+let auditBefore = 0;
+// what changed: the handler's notes (a {from, to} pair as "from → to"), then the policy sections
+function auditWhat(r) {
+  const v = (x) => x === null || x === undefined ? "-" : typeof x === "object" ? JSON.stringify(x) : String(x);
+  const notes = Object.entries(r.detail || {}).map(([k, x]) =>
+    k + " " + (x && typeof x === "object" && "from" in x && "to" in x && Object.keys(x).length === 2 ? v(x.from) + " → " + v(x.to) : v(x)));
+  const secs = r.version && r.version.changed ? ["frame: " + r.version.changed.join(", ")] : [];
+  const refused = r.refused ? ["refused: " + r.refused] : [];
+  return refused.concat(notes, secs).join("; ");
+}
+async function loadAudit(older) {
+  if (!older) auditBefore = 0;
+  const q = new URLSearchParams({ limit: 50 });
+  if (auditBefore) q.set("before", auditBefore);
+  try {
+    const { body } = await api("/api/audit?" + q);
+    const rows = body.records.map((r) => {
+      const tr = el("tr");
+      const a = r.actor;
+      const named = a.user ? (a.name || "?") + " (" + a.user + ")" : "";
+      const tokenWho = a.name ? a.name + " (" + a.role + " token " + a.token_id + ")" : "token " + (a.token_id || "?");
+      const who = { token: tokenWho, operator: named, unknown: "unknown token " + (a.token_sha384 || ""), none: "no credential", host: "the host (token command)",
+        login: "login " + (named || JSON.stringify(a.login || "")), session: "a console session" }[a.kind] || a.kind + (named ? " " + named : "");
+      const target = Object.entries(r.target || {}).map(([k, v]) => k + "=" + v).join(" ");
+      const st = el("td", String(r.status), "num " + (r.status < 300 ? "allow" : "block"));
+      tr.append(el("td", String(r.seq), "num"), el("td", new Date(r.time).toLocaleString()), el("td", who), el("td", r.from || "-"), el("td", r.org || "-"),
+        el("td", r.action), el("td", target), st, el("td", r.version ? "v" + r.version.from + " → v" + r.version.to : ""), el("td", auditWhat(r)));
+      return tr;
+    });
+    if (older) $("audit").tBodies[0].append(...rows); else $("audit").tBodies[0].replaceChildren(...rows);
+    auditBefore = body.next_before || 0;
+    show("olderAudit", !!auditBefore);
+    setMsg("auditMsg", body.records.length ? "" : older ? "no older records" : "nothing recorded yet");
+  } catch (e) { setMsg("auditMsg", e.message, "err"); }
+}
+$("reloadAudit").onclick = () => loadAudit(false);
+
+// ---- API tokens ----
+const tokRoles = { ptctl: ["admin", "agent", "orgplane"], ptauth: ["admin", "org", "gateway"] };
+const tokBase = (svc) => svc === "ptauth" ? "/api/ptauth/tokens" : "/api/tokens";
+function tokRoleOptions() {
+  $("tokRole").replaceChildren(...tokRoles[$("tokSvc").value].map((r) => el("option", r)));
+}
+$("tokSvc").onchange = tokRoleOptions;
+async function loadTokens() {
+  const rows = [];
+  const fmt = (t) => t ? new Date(t).toLocaleString() : "-";
+  for (const svc of ["ptctl", "ptauth"]) {
+    try {
+      const { body } = await api(tokBase(svc));
+      for (const t of body.tokens) {
+        const tr = el("tr");
+        const expired = t.expires_at && new Date(t.expires_at) <= new Date();
+        tr.append(el("td", svc), el("td", t.id), el("td", t.name), el("td", t.role), el("td", fmt(t.created_at)), el("td", t.created_by),
+          el("td", fmt(t.expires_at) + (expired ? " (expired)" : ""), expired ? "block" : ""), el("td", fmt(t.last_used_at)));
+        const td = el("td");
+        td.append(button("revoke", async () => {
+          if (!confirm("Revoke " + svc + " token " + t.id + " (" + t.name + ")? Whatever uses it stops working at once.")) return;
+          try { await api(tokBase(svc) + "/" + t.id, { method: "DELETE" }); setMsg("tokMsg", "revoked " + t.id, "ok"); loadTokens(); loadAudit(false); }
+          catch (e) { setMsg("tokMsg", e.message, "err"); }
+        }));
+        tr.append(td);
+        rows.push(tr);
+      }
+    } catch (e) { setMsg("tokMsg", svc + ": " + e.message, "err"); }
+  }
+  $("tokens").tBodies[0].replaceChildren(...rows);
+}
+$("tokIssue").onclick = async () => {
+  const svc = $("tokSvc").value;
+  const req = { name: $("tokName").value.trim(), role: $("tokRole").value };
+  const days = parseInt($("tokDays").value, 10);
+  if (days > 0) req.expires_at = new Date(Date.now() + days * 86400000).toISOString();
+  try {
+    const { body } = await api(tokBase(svc), { method: "POST", body: JSON.stringify(req), headers: { "Content-Type": "application/json" } });
+    $("tokSecret").value = body.secret; show("tokSecretRow", true); $("tokSecret").select();
+    $("tokName").value = ""; $("tokDays").value = "";
+    setMsg("tokMsg", "issued " + svc + " token " + body.token.id, "ok");
+    loadTokens(); loadAudit(false);
+  } catch (e) { setMsg("tokMsg", e.message, "err"); }
+};
+$("tokHide").onclick = () => { $("tokSecret").value = ""; show("tokSecretRow", false); };
+$("reloadTok").onclick = loadTokens;
+tokRoleOptions();
+$("olderAudit").onclick = () => loadAudit(true);
+
+$("fAction").onchange = refresh;
+$("fView").onchange = refresh;
+$("fType").onchange = refresh;
+$("fText").oninput = () => { clearTimeout(window._ft); window._ft = setTimeout(refresh, 300); };
+setInterval(() => { if ($("auto").checked) refresh(); }, 3000);
+
+async function start() {
+  if (!auth.token && !auth.user) {
+    try { const r = await fetch("/api/session"); if (r.ok) auth.user = (await r.json()).user; } catch (e) {}
+  }
+  layout();
+  if (!auth.token && !auth.user) return;
+  loadOrgs(); loadTop(); loadCats(); loadTokens(); loadOperators(); loadAudit(false);
+  refresh();
+}
+start();
+</script>
+</body>
+</html>

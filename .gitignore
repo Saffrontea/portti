@@ -1,0 +1,9 @@
+# Build outputs
+target/
+__pycache__/
+/client/cli/bin/
+/ptctl/bin/
+
+# Host-local notes, config and helper scripts (not shared)
+*.local.*
+/lab/host/local/

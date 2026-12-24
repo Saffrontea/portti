@@ -1,0 +1,21 @@
+portti client on Linux (systemd). The counterpart of portti_netd.rc / portti_agent.rc.
+Checked with `systemd-analyze verify` and `systemd-sysusers --dry-run` only (2026-12-23):
+not yet run on a real host (see notes/TODO.md, Linux test environment).
+
+Install, as root (binaries from client/build.sh):
+
+  install -m 755 portti-netd portti-agent /usr/local/sbin/
+  install -m 755 ptclient /usr/local/bin/
+  install -D -m 644 portti-root.pem /usr/local/share/portti/portti-root.pem   # GET /api/ca/root.pem
+  install -m 644 portti.sysusers /usr/lib/sysusers.d/portti.conf && systemd-sysusers
+  install -m 644 portti-netd.service portti-agent.service /etc/systemd/system/
+  echo 'PORTTI_AGENT_ARGS="--org-id <org id>"' > /etc/default/portti-agent      # optional
+  systemctl daemon-reload && systemctl enable --now portti-netd portti-agent
+  usermod -aG portti <person>                                                # may use ptclient
+
+Paths: netd state /var/lib/portti/netd (root 0700: wg.key, tunnel.json), agent state
+/var/lib/portti/agent (_portti 0700), sockets /run/portti/netd.sock (_portti only) and
+/run/portti/agent/agent.sock (root, _portti, group portti). ptclient finds the agent at
+/var/run/portti/agent/agent.sock, which is the same file (/var/run -> /run).
+WireGuard: kernel (`--wg-backend kernel`, the default; needs the module) or userspace
+(add `--wg-backend gotatun --wg-if tun10` to netd's ExecStart, build with gotatun).

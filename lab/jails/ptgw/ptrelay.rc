@@ -1,0 +1,39 @@
+#!/bin/sh
+# PROVIDE: ptrelay
+# REQUIRE: NETWORKING ptagent
+# KEYWORD: shutdown
+#
+# The encrypted relay for Private Access direct apps that allow it (policy
+# wireguard.relay + app relay "encrypted"). Forwards WireGuard datagrams it
+# cannot read; ptagent writes its table. Unprivileged.
+. /etc/rc.subr
+name=ptrelay
+rcvar=ptrelay_enable
+load_rc_config $name
+: ${ptrelay_enable:=NO}
+: ${ptrelay_runas:=nobody}
+: ${ptrelay_dir:=/var/run/ptrelay}
+: ${ptrelay_args:="-table ${ptrelay_dir}/table.json -stats ${ptrelay_dir}/stats.json"}
+: ${ptrelay_log:=/var/log/ptrelay.log}
+pidfile=/var/run/${name}.pid
+procname=/usr/local/bin/ptrelay
+command=/usr/sbin/daemon
+command_args="-f -p ${pidfile} -o ${ptrelay_log} -t ${name} -u ${ptrelay_runas} ${procname} ${ptrelay_args}"
+start_precmd="ptrelay_prestart"
+ptrelay_prestart()
+{
+	# table.json: written by ptagent (root); stats.json: by ptrelay
+	install -d -o ${ptrelay_runas} -m 755 ${ptrelay_dir}
+	touch ${ptrelay_log} && chown ${ptrelay_runas} ${ptrelay_log}
+}
+stop_postcmd="portti_wait_supervisor"
+portti_wait_supervisor()
+{
+	i=0
+	while pgrep -q -f "^daemon: ${name}\[" && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+}
+
+run_rc_command "$1"

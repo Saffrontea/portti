@@ -1,0 +1,16 @@
+[package]
+name = "ptquery"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ptlog-store.workspace = true
+ptlog-serve.workspace = true
+portti-apitoken.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+gluesql-core = "0.21"

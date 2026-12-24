@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>org console</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #5f6b7a; --line: #dde2e8;
+  --accent: #2f6feb; --allow: #1a7f37; --block: #cf222e; --warn: #9a6700; --code: #f0f2f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1216; --panel: #171b21; --text: #e6e9ee; --muted: #9aa4b2; --line: #2a313b;
+    --accent: #6ea0ff; --allow: #4ac26b; --block: #ff6b6b; --warn: #d4a72c; --code: #11151a;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 16px; margin: 0 8px 0 0; }
+header .grow { flex: 1; }
+main { display: grid; gap: 16px; padding: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
+section.wide { grid-column: 1 / -1; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
+textarea { width: 100%; min-height: 260px; font: 12px/1.45 ui-monospace, monospace; background: var(--code); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 8px; resize: vertical; }
+input, select, button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+button { cursor: pointer; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.msg { font-size: 13px; color: var(--muted); }
+.msg.err { color: var(--block); }
+.msg.ok { color: var(--allow); }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; }
+.pill { display: inline-block; padding: 0 6px; border-radius: 10px; font-size: 12px; border: 1px solid currentColor; }
+.allow { color: var(--allow); } .block { color: var(--block); } .error, .warn { color: var(--warn); }
+.kpis { display: flex; flex-wrap: wrap; gap: 16px; }
+.kpi b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+.kpi span { color: var(--muted); font-size: 12px; }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-top: 10px; }
+.hidden { display: none !important; }
+code { font: 12px ui-monospace, monospace; }
+pre.box { white-space: pre-wrap; word-break: break-all; background: var(--code); padding: 8px; border-radius: 6px; margin: 8px 0 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>org console</h1>
+  <span id="who" class="msg"></span>
+  <span class="grow"></span>
+  <button id="logout" class="hidden">log out</button>
+  <span id="authMsg" class="msg"></span>
+</header>
+<main>
+  <section id="loginSection" class="wide hidden">
+    <h2>Log in — an admin of your org</h2>
+    <div class="row">
+      <input id="loginUser" placeholder="user@login-domain" size="22" autocomplete="username">
+      <input id="loginOrg" placeholder="org id (if no login domain)" size="16">
+      <input id="loginPass" type="password" placeholder="password" size="16" autocomplete="current-password">
+      <button class="primary" id="login">log in</button>
+    </div>
+    <h2 style="margin-top:16px">Accept an invitation — the first admin of a new org</h2>
+    <div class="row">
+      <input id="invOrg" placeholder="org id" size="16">
+      <input id="invCode" placeholder="invitation code (zinv_…)" size="30" autocomplete="off">
+      <input id="invUser" placeholder="your user name" size="14" autocomplete="username">
+      <input id="invPass" type="password" placeholder="password (12+ chars)" size="16" autocomplete="new-password">
+      <button id="invite">accept</button>
+    </div>
+    <h2 style="margin-top:16px">Support access — a grant an org gave you (read only)</h2>
+    <div class="row">
+      <input id="supOrg" placeholder="org id" size="16">
+      <input id="supToken" type="password" placeholder="support token (zsup_…)" size="30" autocomplete="off">
+      <button id="support">open</button>
+    </div>
+    <div class="row"><span id="loginMsg" class="msg"></span></div>
+  </section>
+
+  <section id="orgSection" class="wide hidden">
+    <h2>Org</h2>
+    <div class="scroll"><table id="orgInfo"><tbody></tbody></table></div>
+    <p class="msg">The org's registry entry and what the platform allocated to it are the operator's; the rest of this page is yours.</p>
+  </section>
+
+  <section id="policySection" class="hidden">
+    <h2>Policy</h2>
+    <textarea id="policy" spellcheck="false"></textarea>
+    <div class="row admin">
+      <button class="primary" id="savePolicy">Save (new version)</button>
+      <button id="reloadPolicy">Reload</button>
+      <span id="policyMsg" class="msg"></span>
+    </div>
+    <p class="msg">default, tls_inspection, firewall, rules, response_rules, dlp_rules, custom_categories, recategorize, site_aliases, private_apps, admins. Users, groups, devices and connectors are managed on their own.</p>
+    <div class="row">
+      <input id="testHost" placeholder="host to test" size="24">
+      <input id="testMethod" placeholder="method" size="7">
+      <input id="testPath" placeholder="/path" size="10">
+      <input id="testUser" placeholder="user (name)" size="10">
+      <button id="test">Test</button>
+      <span id="testMsg" class="msg"></span>
+    </div>
+  </section>
+
+  <section id="dirSection" class="hidden">
+    <h2>Users</h2>
+    <div class="scroll"><table id="users"><thead><tr><th>name</th><th>id</th><th>groups</th><th>credentials</th><th class="num">sessions</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="row admin">
+      <input id="newUser" placeholder="name" size="10">
+      <select id="newUserGroups" multiple size="3"></select>
+      <button id="addUser">Add user</button>
+    </div>
+    <h2 style="margin-top:16px">Groups</h2>
+    <div class="scroll"><table id="groups"><thead><tr><th>name</th><th>id</th><th>description</th><th>members</th><th>used by</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="row admin">
+      <input id="newGroup" placeholder="name" size="10">
+      <input id="newGroupDesc" placeholder="description" size="20">
+      <button id="addGroup">Add group</button>
+    </div>
+    <div class="row"><span id="dirMsg" class="msg"></span></div>
+    <pre id="tokenBox" class="msg box hidden"></pre>
+  </section>
+
+  <section id="devSection" class="wide hidden">
+    <h2>Devices and connectors</h2>
+    <div class="scroll"><table id="devices"><thead><tr><th>device address</th><th>user</th><th>key</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="scroll" style="margin-top:12px"><table id="connectors"><thead><tr><th>connector</th><th>address</th><th>routes</th><th>key</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="row admin">
+      <input id="conName" placeholder="connector name" size="12">
+      <input id="conRoutes" placeholder="routes (10.4.0.0/24, ...)" size="28">
+      <button id="conEnroll">Enrollment code</button>
+      <span id="devMsg" class="msg"></span>
+    </div>
+    <pre id="conBox" class="msg box hidden"></pre>
+    <h2 style="margin-top:16px">Sites</h2>
+    <p class="msg">A site is a network of yours behind a router that links to the gateway over WireGuard: traffic from its networks is this org's, and only that router's key can bring it.</p>
+    <div class="scroll"><table id="sites"><thead><tr><th>site</th><th>kind</th><th>networks</th><th>router</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="row admin">
+      <input id="siteName" placeholder="site name" size="12">
+      <input id="siteSources" placeholder="its networks (10.5.1.0/24, ...)" size="28">
+      <button id="siteEnroll">Enrollment code</button>
+    </div>
+
+  <section id="logSection" class="wide hidden">
+    <h2>Logs — this org's traffic</h2>
+    <div class="row" style="margin-top:0">
+      <select id="fType"><option value="access">web</option><option value="fw">firewall</option></select>
+      <select id="fAction"><option value="">all decisions</option><option>allow</option><option>block</option><option>warn</option><option>auth</option></select>
+      <input id="fText" placeholder="filter host / user" size="24">
+      <select id="fRange"><option value="1">last hour</option><option value="6">last 6 h</option><option value="24">last 24 h</option></select>
+      <button id="reloadLogs">show</button>
+      <span id="logMsg" class="msg"></span>
+    </div>
+    <div class="scroll"><table id="logs"><thead></thead><tbody></tbody></table></div>
+  </section>
+
+  <section id="supSection" class="hidden">
+    <h2>Support access</h2>
+    <p class="msg">None by default. A grant lets someone you name (the platform's support) read this console for a while, read only; every read is in the audit log.</p>
+    <div class="scroll"><table id="grants"><thead><tr><th>id</th><th>for</th><th>until</th><th>by</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="row">
+      <input id="supFor" placeholder="for whom (name, ticket)" size="24">
+      <select id="supHours"><option value="1">1 h</option><option value="4">4 h</option><option value="8">8 h</option><option value="24">24 h</option></select>
+      <button id="grant">Grant</button>
+      <span id="supMsg" class="msg"></span>
+    </div>
+    <pre id="supBox" class="msg box hidden"></pre>
+  </section>
+
+  <section id="auditSection" class="hidden">
+    <h2>Audit log — who did what in this org</h2>
+    <div class="row" style="margin-top:0"><button id="reloadAudit">reload</button> <button id="olderAudit" class="hidden">older</button> <span id="auditMsg" class="msg"></span></div>
+    <div class="scroll"><table id="audit"><thead><tr>
+      <th class="num">#</th><th>time</th><th>who</th><th>from</th><th>action</th><th>target</th><th class="num">status</th><th>version</th><th>what changed</th>
+    </tr></thead><tbody></tbody></table></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+// The BFF keeps the login (an HttpOnly cookie): this page never sees a token.
+let me = null, groups = [], policyEtag = "", auditBefore = 0;
+const orgPath = (rest) => "/api/orgs/" + encodeURIComponent(me.org_id) + (rest || "");
+const admin = () => me && me.kind === "admin";
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ "X-Portti-CSRF": "1" }, opts.body ? { "Content-Type": "application/json" } : {}, opts.headers || {});
+  const res = await fetch(path, Object.assign({ credentials: "same-origin" }, opts, { headers }));
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch (e) { body = text; }
+  if (res.status === 401 && me) { me = null; layout(); }
+  if (!res.ok) throw new Error((body && body.error) || res.status + " " + res.statusText);
+  return { body, res };
+}
+const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body) });
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function button(text, fn) { const b = el("button", text); b.onclick = fn; return b; }
+function pill(action) { return el("span", action || "-", "pill " + (action || "")); }
+function fmtTime(ms) { return ms ? new Date(ms).toLocaleString() : "-"; }
+function fmtBytes(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + "M" : n >= 1024 ? (n / 1024).toFixed(1) + "k" : String(n || 0); }
+function setMsg(id, text, kind) { const m = $(id); m.textContent = text; m.className = "msg " + (kind || ""); }
+function show(id, on) { $(id).classList.toggle("hidden", !on); }
+
+function layout() {
+  const on = !!me;
+  show("loginSection", !on); show("logout", on);
+  for (const id of ["orgSection", "policySection", "dirSection", "devSection", "logSection", "auditSection"]) show(id, on);
+  show("supSection", admin());
+  document.querySelectorAll(".admin").forEach((e) => e.classList.toggle("hidden", !admin()));
+  $("policy").readOnly = !admin();
+  $("who").textContent = !on ? "" : (me.kind === "support" ? "support access (read only)" : me.user + " — admin") +
+    " — " + (me.org_name || "") + " (" + me.org_id + ")" + " — until " + new Date(me.ends_at).toLocaleString();
+}
+
+// ---- log in ----
+async function begin(path, body, clear) {
+  try {
+    const { body: res } = await post(path, body);
+    clear.forEach((id) => { $(id).value = ""; });
+    me = res; setMsg("loginMsg", ""); start();
+  } catch (e) { setMsg("loginMsg", e.message, "err"); }
+}
+$("login").onclick = () => {
+  const b = { user: $("loginUser").value.trim(), password: $("loginPass").value };
+  if ($("loginOrg").value.trim()) b.org_id = $("loginOrg").value.trim();
+  begin("/session/login", b, ["loginPass"]);
+};
+$("loginPass").onkeydown = (e) => { if (e.key === "Enter") $("login").onclick(); };
+$("invite").onclick = () => begin("/session/invite", { org_id: $("invOrg").value.trim(), code: $("invCode").value.trim(),
+  user: $("invUser").value.trim(), password: $("invPass").value }, ["invCode", "invPass"]);
+$("support").onclick = () => begin("/session/support", { org_id: $("supOrg").value.trim(), token: $("supToken").value.trim() }, ["supToken"]);
+$("logout").onclick = async () => { try { await post("/session/logout", {}); } catch (e) {} me = null; layout(); };
+
+// ---- the org ----
+async function loadOrg() {
+  try {
+    const { body: o } = await api(orgPath(""));
+    const rows = [["name", o.name], ["id", o.id], ["login domain", o.login_domain || "-"], ["state", o.state],
+      ["tunnel", o.wireguard && o.wireguard.net ? o.wireguard.ifname + " " + o.wireguard.net + " — devices reach " + (o.endpoint || "-") : "-"],
+      ["sites (the operator's)", (o.sites || []).map((s) => s.name + " " + s.sources.join(" ")).join("; ") || "-"],
+      ["contents", "v" + o.version + " — " + o.users + " users, " + o.groups + " groups, " + o.devices + " devices, " + o.connectors + " connectors, " + o.private_apps + " private apps"]];
+    for (const [gw, a] of Object.entries(o.applied || {})) {
+      rows.push(["gateway " + gw, "applies v" + a.version + (a.rejected ? " — refused v" + a.rejected.version + ": " + a.rejected.error : "")]);
+    }
+    $("orgInfo").tBodies[0].replaceChildren(...rows.map(([k, v]) => { const tr = el("tr"); tr.append(el("th", k), el("td", String(v))); return tr; }));
+  } catch (e) { $("orgInfo").tBodies[0].replaceChildren(el("tr", e.message)); }
+}
+
+async function loadPolicy() {
+  try {
+    const { body, res } = await api(orgPath("/policy"));
+    policyEtag = res.headers.get("ETag") || "";
+    $("policy").value = JSON.stringify(body, null, 2);
+    setMsg("policyMsg", "loaded");
+  } catch (e) { setMsg("policyMsg", e.message, "err"); }
+}
+$("savePolicy").onclick = async () => {
+  let parsed;
+  try { parsed = JSON.parse($("policy").value); } catch (e) { setMsg("policyMsg", "JSON: " + e.message, "err"); return; }
+  try {
+    const { body } = await api(orgPath("/policy"), { method: "PUT", body: JSON.stringify(parsed), headers: { "If-Match": policyEtag } });
+    setMsg("policyMsg", "saved as v" + body.version + " — the gateways pick it up within a few seconds", "ok");
+    loadPolicy(); loadOrg(); loadAudit(false);
+  } catch (e) { setMsg("policyMsg", e.message, "err"); }
+};
+$("reloadPolicy").onclick = loadPolicy;
+
+async function testHost() {
+  const h = $("testHost").value.trim();
+  if (!h) return;
+  const q = new URLSearchParams({ host: h });
+  for (const [k, id] of [["user", "testUser"], ["path", "testPath"], ["method", "testMethod"]]) if ($(id).value.trim()) q.set(k, $(id).value.trim());
+  try {
+    const { body } = await api(orgPath("/policy/test?" + q));
+    const m = $("testMsg");
+    m.textContent = ""; m.className = "msg";
+    m.append(pill(body.action), " " + (body.method ? body.method + " " : "") + body.host + (body.path || "") + (body.user ? " as " + body.user : " (no user)") +
+      " — rule " + body.rule + (body.require ? " (requires " + body.require + ")" : "") + ", tls " + body.tls +
+      ((body.categories || []).length ? " — categories " + body.categories.join(", ") : "") +
+      (body.inner ? " — decided per request when inspected" : "") + (body.unavailable ? " — blocked: category database unavailable" : ""));
+  } catch (e) { setMsg("testMsg", e.message, "err"); }
+}
+$("test").onclick = testHost;
+$("testHost").onkeydown = (e) => { if (e.key === "Enter") testHost(); };
+
+// ---- users and groups ----
+async function loadUsers() {
+  try {
+    const { body } = await api(orgPath("/users"));
+    const path = (u, rest) => orgPath("/users/" + encodeURIComponent(u.name) + (rest || ""));
+    $("users").tBodies[0].replaceChildren(...(body || []).map((u) => {
+      const tr = el("tr");
+      const actions = el("td");
+      if (admin()) actions.append(
+        button("password", () => { const p = prompt("new password for " + u.name + " (8+ chars)"); if (p) dirCall("PUT", path(u, "/password"), { password: p }); }), " ",
+        button("proxy token", () => dirCall("POST", path(u, "/token"), null, true)), " ",
+        button("enroll device", () => dirCall("POST", path(u, "/enroll"), null, true)), " ",
+        button("log out", () => dirCall("POST", path(u, "/revoke"))), " ",
+        button("groups", () => { const g = pickGroups(u.groups || [], "groups of " + u.name + " (comma separated)"); if (g) dirCall("PUT", path(u), { groups: g }); }), " ",
+        button("rename", () => { const n = prompt("new name for " + u.name + " (rules and devices follow; id stays " + u.id + ")", u.name); if (n && n !== u.name) dirCall("PUT", path(u), { name: n.trim() }); }), " ",
+        button("delete", () => { if (confirm("delete user " + u.name + " and their devices?")) dirCall("DELETE", path(u)); }));
+      tr.append(el("td", u.name + (u.admin ? " (admin)" : "")), el("td", u.id), el("td", (u.groups || []).join(", ") || "-"),
+        el("td", (u.methods || []).join(", ") || "-"), el("td", String(u.sessions || 0), "num"), actions);
+      return tr;
+    }));
+  } catch (e) { setMsg("dirMsg", e.message, "err"); }
+}
+function pickGroups(current, title) {
+  const names = groups.map((g) => g.name);
+  const s = prompt(title + "\ngroups of this org: " + (names.join(", ") || "(none yet)"), current.join(","));
+  if (s === null) return null;
+  const picked = s.split(",").map((x) => x.trim()).filter(Boolean);
+  const bad = picked.filter((x) => !names.includes(x));
+  if (bad.length) { setMsg("dirMsg", "no such group: " + bad.join(", "), "err"); return null; }
+  return picked;
+}
+$("addUser").onclick = () => {
+  const name = $("newUser").value.trim();
+  if (!name) return;
+  dirCall("POST", orgPath("/users"), { name, groups: [...$("newUserGroups").selectedOptions].map((o) => o.value) });
+  $("newUser").value = "";
+};
+async function loadGroups() {
+  try {
+    const { body } = await api(orgPath("/groups"));
+    groups = body || [];
+    $("newUserGroups").replaceChildren(...groups.map((g) => { const o = el("option", g.name); o.value = g.name; return o; }));
+    const path = (g) => orgPath("/groups/" + encodeURIComponent(g.name));
+    $("groups").tBodies[0].replaceChildren(...groups.map((g) => {
+      const tr = el("tr");
+      const act = el("td");
+      if (admin()) act.append(
+        button("members", () => { const s = prompt("members of " + g.name + " (user names, comma separated)", g.members.join(",")); if (s !== null) dirCall("PUT", path(g), { members: s.split(",").map((x) => x.trim()).filter(Boolean) }); }), " ",
+        button("describe", () => { const d = prompt("description of " + g.name, g.description || ""); if (d !== null) dirCall("PUT", path(g), { description: d }); }), " ",
+        button("rename", () => { const n = prompt("new name for " + g.name + " (members, rules, apps and admins follow; id stays " + g.id + ")", g.name); if (n && n !== g.name) dirCall("PUT", path(g), { name: n.trim() }); }), " ",
+        button("delete", () => { if (confirm("delete group " + g.name + "?")) dirCall("DELETE", path(g)); }));
+      tr.append(el("td", g.name), el("td", g.id), el("td", g.description || "-"), el("td", g.members.join(", ") || "-"), el("td", g.used_by.join(", ") || "-"), act);
+      return tr;
+    }));
+  } catch (e) { setMsg("dirMsg", e.message, "err"); }
+}
+$("addGroup").onclick = () => {
+  const name = $("newGroup").value.trim();
+  if (!name) return;
+  dirCall("POST", orgPath("/groups"), { name, description: $("newGroupDesc").value.trim() });
+  $("newGroup").value = ""; $("newGroupDesc").value = "";
+};
+async function dirCall(method, path, body, showToken) {
+  show("tokenBox", false);
+  try {
+    const { body: res } = await api(path, { method, body: body ? JSON.stringify(body) : undefined });
+    setMsg("dirMsg", res && res.version ? "ok — v" + res.version : (res && res.revoked !== undefined ? "ok — " + res.revoked + " session(s) ended" : "ok"), "ok");
+    if (showToken && res && res.code) {
+      $("tokenBox").textContent = "device enrollment code for " + res.user + " (single use, until " +
+        new Date(res.expires_at).toLocaleTimeString() + "):\n" + res.code +
+        "\n\non the device (as root; the client installed for this org: install-client.sh --org-id " + res.org_id + "):\n  ptclient enroll " + res.code;
+      show("tokenBox", true);
+    }
+    if (showToken && res && res.token) {
+      const name = decodeURIComponent(path.split("/")[5]);
+      $("tokenBox").textContent = "proxy token for " + name + " (shown once):\n" + res.token +
+        "\n\nfrom this org's network: HTTP_PROXY=http://" + name + ":" + res.token + "@<gateway>:3128" +
+        "\nfrom elsewhere, name the org: user " + name + "@<login domain>";
+      show("tokenBox", true);
+    }
+    loadGroups(); loadUsers(); loadDevices(); loadOrg(); loadAudit(false);
+  } catch (e) { setMsg("dirMsg", e.message, "err"); }
+}
+
+// ---- devices and connectors ----
+async function loadDevices() {
+  try {
+    const [{ body: devs }, { body: cons }, { body: sites }] = await Promise.all([api(orgPath("/devices")), api(orgPath("/connectors")), api(orgPath("/sites"))]);
+    $("sites").tBodies[0].replaceChildren(...(sites || []).map((st) => {
+      const tr = el("tr");
+      const act = el("td");
+      if (admin() && !st.operator) act.append(button("remove", () => { if (confirm("remove site " + st.name + "? Its router's link goes.")) devCall("DELETE", orgPath("/sites/" + encodeURIComponent(st.name))); }));
+      tr.append(el("td", st.name), el("td", st.operator ? st.kind + " (the operator's)" : "WireGuard link"), el("td", st.sources.join(", ")),
+        el("td", st.ip ? st.ip + " " + st.wg_key.slice(0, 12) + "…" : "-"), act);
+      return tr;
+    }));
+    $("devices").tBodies[0].replaceChildren(...(devs || []).map((d) => {
+      const tr = el("tr");
+      const act = el("td");
+      if (admin()) act.append(button("remove", () => { if (confirm("remove device " + d.ip + " of " + d.user + "?")) devCall("DELETE", orgPath("/devices/" + encodeURIComponent(d.ip))); }));
+      tr.append(el("td", d.ip), el("td", d.user), el("td", d.wg_key ? d.wg_key.slice(0, 12) + "…" : "(address only)"), act);
+      return tr;
+    }));
+    $("connectors").tBodies[0].replaceChildren(...(cons || []).map((c) => {
+      const tr = el("tr");
+      const act = el("td");
+      if (admin()) act.append(button("remove", () => { if (confirm("remove connector " + c.name + "?")) devCall("DELETE", orgPath("/connectors/" + encodeURIComponent(c.name))); }));
+      tr.append(el("td", c.name), el("td", c.ip), el("td", c.routes.join(", ")), el("td", c.wg_key.slice(0, 12) + "…"), act);
+      return tr;
+    }));
+  } catch (e) { setMsg("devMsg", e.message, "err"); }
+}
+async function devCall(method, path, body) {
+  show("conBox", false);
+  try {
+    const { body: res } = await api(path, { method, body: body ? JSON.stringify(body) : undefined });
+    setMsg("devMsg", res && res.version ? "ok — v" + res.version : "ok", "ok");
+    if (res && res.code) {
+      const what = res.site ? "site enrollment code for " + res.site + " (" + res.sources.join(", ") : "connector enrollment code for " + res.connector + " (" + res.routes.join(", ");
+      $("conBox").textContent = what + "; single use, until " + new Date(res.expires_at).toLocaleTimeString() + "):\n" + res.code +
+        (res.site ? "\n\nthe router sends {code, public_key} to https://login.portti/v1/enroll (its own WireGuard key; the private key stays there)" : "");
+      show("conBox", true);
+    }
+    loadDevices(); loadOrg(); loadAudit(false);
+  } catch (e) { setMsg("devMsg", e.message, "err"); }
+}
+$("siteEnroll").onclick = () => {
+  const name = $("siteName").value.trim();
+  if (!name) return;
+  devCall("POST", orgPath("/sites/" + encodeURIComponent(name) + "/enroll"), { sources: $("siteSources").value.split(",").map((x) => x.trim()).filter(Boolean) });
+};
+$("conEnroll").onclick = () => {
+  const name = $("conName").value.trim();
+  if (!name) return;
+  devCall("POST", orgPath("/connectors/" + encodeURIComponent(name) + "/enroll"), { routes: $("conRoutes").value.split(",").map((x) => x.trim()).filter(Boolean) });
+};
+
+// ---- logs (what the org may see of its own traffic) ----
+async function loadLogs() {
+  const typ = $("fType").value;
+  const to = Date.now() + 60000;
+  const q = new URLSearchParams({ type: typ, limit: "200", from_ms: String(to - Number($("fRange").value) * 3600000), to_ms: String(to) });
+  if ($("fAction").value) q.set("decision", typ === "fw" && !["allow", "block"].includes($("fAction").value) ? "block" : $("fAction").value);
+  if ($("fText").value.trim()) q.set("q", $("fText").value.trim());
+  try {
+    const { body } = await api(orgPath("/logs?" + q));
+    const cols = typ === "fw"
+      ? ["time", "source", "user", "proto", "destination", "port", "decision", "rule"]
+      : ["time", "user", "device", "method", "host", "path", "decision", "rule", "categories", "status", "inspected", "problem", "up", "down", "ms"];
+    $("logs").tHead.replaceChildren(el("tr"));
+    $("logs").tHead.rows[0].append(...cols.map((c) => el("th", c, ["up", "down", "ms", "status", "port"].includes(c) ? "num" : "")));
+    $("logs").tBodies[0].replaceChildren(...body.records.map((r) => {
+      const tr = el("tr");
+      if (typ === "fw") {
+        tr.append(el("td", fmtTime(r.ts_ms)), el("td", r.source), el("td", r.user || "-"), el("td", r.proto), el("td", r.destination), el("td", String(r.port || ""), "num"));
+        const d = el("td"); d.append(pill(r.action)); tr.append(d, el("td", r.rule));
+      } else {
+        tr.append(el("td", fmtTime(r.ts_ms)), el("td", r.user || "-"), el("td", r.device || "-"), el("td", r.method || "-"), el("td", r.host || "-"), el("td", r.path || ""));
+        const d = el("td"); d.append(pill(r.decision));
+        tr.append(d, el("td", r.rule || "-"), el("td", (r.categories || []).join(", ")), el("td", r.status == null ? "-" : String(r.status), "num"),
+          el("td", r.inspected ? "inspected" : "-"), el("td", r.problem || ""), el("td", fmtBytes(r.bytes_up), "num"), el("td", fmtBytes(r.bytes_down), "num"), el("td", String(r.duration_ms), "num"));
+      }
+      return tr;
+    }));
+    setMsg("logMsg", body.records.length + " records" + (body.truncated ? " (truncated)" : ""));
+  } catch (e) { setMsg("logMsg", e.message, "err"); }
+}
+$("reloadLogs").onclick = loadLogs;
+
+// ---- support grants ----
+async function loadGrants() {
+  if (!admin()) return;
+  try {
+    const { body } = await api(orgPath("/support"));
+    $("grants").tBodies[0].replaceChildren(...(body || []).map((g) => {
+      const tr = el("tr");
+      const act = el("td");
+      act.append(button("revoke", async () => { try { await api(orgPath("/support/" + g.id), { method: "DELETE" }); setMsg("supMsg", "revoked", "ok"); loadGrants(); loadAudit(false); } catch (e) { setMsg("supMsg", e.message, "err"); } }));
+      tr.append(el("td", g.id), el("td", g.operator), el("td", new Date(g.expires_at).toLocaleString()), el("td", g.created_by), act);
+      return tr;
+    }));
+  } catch (e) { setMsg("supMsg", e.message, "err"); }
+}
+$("grant").onclick = async () => {
+  show("supBox", false);
+  try {
+    const { body } = await post(orgPath("/support"), { operator: $("supFor").value.trim(), hours: Number($("supHours").value) });
+    $("supBox").textContent = "support token for " + body.grant.operator + " (shown once; read only until " + new Date(body.grant.expires_at).toLocaleString() +
+      "):\norg id " + me.org_id + "\n" + body.token;
+    show("supBox", true); $("supFor").value = "";
+    loadGrants(); loadAudit(false);
+  } catch (e) { setMsg("supMsg", e.message, "err"); }
+};
+
+// ---- audit ----
+function who(a) {
+  switch (a.kind) {
+    case "org_admin": case "login": return (a.name || a.login || "?") + (a.user ? " (" + a.user + ")" : "");
+    case "support": return "support: " + (a.name || "") + " (" + (a.token_id || "") + ")";
+    case "enrollment": return "enrollment" + (a.user ? " (" + a.user + ")" : "");
+    case "host": return "the platform";
+    default: return a.kind + (a.token_sha384 ? " " + a.token_sha384 : "");
+  }
+}
+async function loadAudit(older) {
+  if (!older) auditBefore = 0;
+  const q = new URLSearchParams({ limit: "50" });
+  if (auditBefore) q.set("before", String(auditBefore));
+  try {
+    const { body } = await api(orgPath("/audit?" + q));
+    const rows = body.records.map((r) => {
+      const tr = el("tr");
+      const v = r.version ? "v" + r.version.from + "→v" + r.version.to : "";
+      const what = [...(r.version && r.version.changed || []), ...Object.entries(r.detail || {}).map(([k, x]) => k + "=" + JSON.stringify(x))].join("; ");
+      tr.append(el("td", String(r.seq), "num"), el("td", new Date(r.time).toLocaleString()), el("td", who(r.actor)), el("td", r.from || ""),
+        el("td", r.action), el("td", Object.values(r.target || {}).join(" ")), el("td", r.status ? String(r.status) : "", "num"), el("td", v),
+        el("td", (r.refused ? "refused: " + r.refused + (what ? "; " : "") : "") + what));
+      return tr;
+    });
+    if (older) $("audit").tBodies[0].append(...rows); else $("audit").tBodies[0].replaceChildren(...rows);
+    auditBefore = body.next_before || 0;
+    show("olderAudit", !!body.next_before);
+    setMsg("auditMsg", "");
+  } catch (e) { setMsg("auditMsg", e.message, "err"); }
+}
+$("reloadAudit").onclick = () => loadAudit(false);
+$("olderAudit").onclick = () => loadAudit(true);
+
+async function start() {
+  if (!me) {
+    try { me = (await api("/session")).body; } catch (e) { me = null; }
+  }
+  layout();
+  if (!me) return;
+  loadOrg(); loadPolicy(); await loadGroups(); loadUsers(); loadDevices(); loadAudit(false); loadGrants(); loadLogs();
+}
+start();
+</script>
+</body>
+</html>

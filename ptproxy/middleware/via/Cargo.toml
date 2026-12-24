@@ -1,0 +1,8 @@
+[package]
+name = "ptproxy-mw-via"
+version = "0.1.0"
+edition = "2021"
+description = "ptproxy middleware: add Via (RFC 9110 7.6.3) to requests sent upstream"
+
+[dependencies]
+ptproxy-mw = { path = "../api" }

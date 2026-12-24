@@ -1,0 +1,38 @@
+#!/bin/sh
+# PROVIDE: ptcollect
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=ptcollect
+rcvar=ptcollect_enable
+load_rc_config $name
+: ${ptcollect_enable:=NO}
+: ${ptcollect_args:="--listen 10.0.0.6:6514 --root /var/db/ptlog/raw --data /var/db/ptcollect --tls-cert /usr/local/etc/ptcollect/tls/cert.pem --tls-key /usr/local/etc/ptcollect/tls/key.pem"}
+: ${ptcollect_log:=/var/log/ptcollect.log}
+: ${ptcollect_runas:=ptcollect}   # not ${name}_user: rc.subr would already run daemon(8) as that user
+pidfile=/var/run/ptcollect/${name}.pid
+procname=/usr/local/bin/ptcollect
+command=/usr/sbin/daemon
+# daemon(8) switches to the user (-u) before writing the pidfile and opening
+# the log: both must be writable by that user
+command_args="-f -u ${ptcollect_runas} -p ${pidfile} -o ${ptcollect_log} -t ${name} ${procname} ${ptcollect_args}"
+start_precmd="ptcollect_prestart"
+ptcollect_prestart()
+{
+	install -d -o ${ptcollect_runas} /var/run/ptcollect
+	touch ${ptcollect_log} && chown ${ptcollect_runas} ${ptcollect_log}
+}
+# daemon(8) with -p: "stop" kills the child, and the supervisor exits a moment
+# later still holding the pidfile lock; a "start" in between fails with
+# "process already running". Wait (up to 5 s) for the supervisor to be gone.
+stop_postcmd="portti_wait_supervisor"
+portti_wait_supervisor()
+{
+	i=0
+	while pgrep -q -f "^daemon: ${name}\[" && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+}
+
+run_rc_command "$1"

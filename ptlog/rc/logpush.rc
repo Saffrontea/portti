@@ -1,0 +1,30 @@
+#!/bin/sh
+# PROVIDE: logpush
+# REQUIRE: NETWORKING syslogd
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=logpush
+rcvar=logpush_enable
+load_rc_config $name
+: ${logpush_enable:=NO}
+: ${logpush_args:="--config /usr/local/etc/logpush/config.json"}
+: ${logpush_log:=/var/log/logpush.log}
+pidfile=/var/run/${name}.pid
+procname=/usr/local/bin/logpush
+command=/usr/sbin/daemon
+# runs as root: it reads the other services' logs, which daemon(8) creates mode 600
+command_args="-f -p ${pidfile} -o ${logpush_log} -t ${name} ${procname} ${logpush_args}"
+# daemon(8) with -p: "stop" kills the child, and the supervisor exits a moment
+# later still holding the pidfile lock; a "start" in between fails with
+# "process already running". Wait (up to 5 s) for the supervisor to be gone.
+stop_postcmd="portti_wait_supervisor"
+portti_wait_supervisor()
+{
+	i=0
+	while pgrep -q -f "^daemon: ${name}\[" && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+}
+
+run_rc_command "$1"

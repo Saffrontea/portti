@@ -1,0 +1,41 @@
+#!/bin/sh
+# PROVIDE: porttisite
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+#
+# The site's WireGuard link (portti-site enroll wrote /usr/local/etc/porttisite/site.env):
+# wg0 with the router's key, the gateway as its one peer; everything but the
+# local networks (the underlay, the site's own) goes through it.
+. /etc/rc.subr
+name=porttisite
+rcvar=porttisite_enable
+load_rc_config $name
+: ${porttisite_enable:=NO}
+D=/usr/local/etc/porttisite
+start_cmd=porttisite_start
+stop_cmd=porttisite_stop
+
+porttisite_start()
+{
+	[ -s $D/site.env ] || err 1 "no $D/site.env: portti-site enroll CODE"
+	. $D/site.env
+	ifconfig wg0 >/dev/null 2>&1 || ifconfig wg create name wg0 >/dev/null
+	wg set wg0 private-key $D/wg.key peer "$SERVER_PUBLIC_KEY" endpoint "$ENDPOINT" allowed-ips "$ALLOWED_IPS" persistent-keepalive 25
+	ifconfig wg0 inet "$ADDRESS" up
+	# the two halves beat the default route; the underlay (on a connected net) stays
+	for h in 0.0.0.0/1 128.0.0.0/1; do
+		route -q delete -net $h >/dev/null 2>&1 || true
+		route -q add -net $h -interface wg0
+	done
+	echo "porttisite: wg0 $ADDRESS -> $ENDPOINT"
+}
+
+porttisite_stop()
+{
+	for h in 0.0.0.0/1 128.0.0.0/1; do
+		route -q delete -net $h >/dev/null 2>&1 || true
+	done
+	ifconfig wg0 destroy 2>/dev/null || true
+}
+
+run_rc_command "$1"

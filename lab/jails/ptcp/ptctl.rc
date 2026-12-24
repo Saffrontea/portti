@@ -1,0 +1,30 @@
+#!/bin/sh
+# PROVIDE: ptctl
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=ptctl
+rcvar=ptctl_enable
+load_rc_config $name
+: ${ptctl_enable:=NO}
+: ${ptctl_args:="-listen 10.0.0.3:8080 -agent-listen 10.3.0.2:8080 -ptauth-url http://10.3.0.2:8443 -data /var/db/ptctl"}
+# admin API + UI on 10.0.0.3; gateways (agent token, enrollment relay) only via the control-plane tunnel
+: ${ptctl_log:=/var/log/ptctl.log}
+pidfile=/var/run/${name}.pid
+procname=/usr/local/bin/ptctl
+command=/usr/sbin/daemon
+command_args="-f -p ${pidfile} -o ${ptctl_log} -t ${name} ${procname} ${ptctl_args}"
+# daemon(8) with -p: "stop" kills the child, and the supervisor exits a moment
+# later still holding the pidfile lock; a "start" in between fails with
+# "process already running". Wait (up to 5 s) for the supervisor to be gone.
+stop_postcmd="portti_wait_supervisor"
+portti_wait_supervisor()
+{
+	i=0
+	while pgrep -q -f "^daemon: ${name}\[" && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+}
+
+run_rc_command "$1"

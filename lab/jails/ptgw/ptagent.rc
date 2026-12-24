@@ -1,0 +1,29 @@
+#!/bin/sh
+# PROVIDE: ptagent
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=ptagent
+rcvar=ptagent_enable
+load_rc_config $name
+: ${ptagent_enable:=NO}
+: ${ptagent_args:="-ctl http://10.3.0.2:8080 -org http://10.3.0.3:8090 -id ptgw"}   # ptctl's and ptorg's agent APIs, via the control-plane tunnel
+: ${ptagent_log:=/var/log/ptagent.log}
+pidfile=/var/run/${name}.pid
+procname=/usr/local/bin/ptagent
+command=/usr/sbin/daemon
+command_args="-f -p ${pidfile} -o ${ptagent_log} -t ${name} ${procname} ${ptagent_args}"
+# daemon(8) with -p: "stop" kills the child, and the supervisor exits a moment
+# later still holding the pidfile lock; a "start" in between fails with
+# "process already running". Wait (up to 5 s) for the supervisor to be gone.
+stop_postcmd="portti_wait_supervisor"
+portti_wait_supervisor()
+{
+	i=0
+	while pgrep -q -f "^daemon: ${name}\[" && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+}
+
+run_rc_command "$1"

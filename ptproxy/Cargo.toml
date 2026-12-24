@@ -1,0 +1,56 @@
+[package]
+name = "ptproxy"
+version = "0.1.0"
+edition = "2021"
+description = "portti data plane: explicit forward proxy with host policy"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+httparse = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+libc = "0.2"
+openssl = "0.10"
+nbtls = { path = "../../nbtls/nbtls-rs", features = ["quic"] }
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+http = "1"
+bytes = "1"
+# QUIC inspection (h3 towards the client). quinn without rustls/ring: TLS is
+# nbtls-quinn (OpenSSL); sockets are our own (capability mode, see quic_inspect.rs).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+nbtls-quinn = { path = "../../nbtls/nbtls-quinn" }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+# Middleware (see src/middleware.rs): the API every middleware is written
+# against, and middleware crates, each behind its feature.
+ptproxy-mw = { path = "middleware/api" }
+# URL categories (crate catdb, also linked into ptctl over its C ABI)
+ptcatdb = { path = "../catdb" }
+ptproxy-mw-via = { path = "middleware/via", optional = true }
+ptproxy-mw-dlp = { path = "middleware/dlp", optional = true }
+
+[features]
+default = ["dlp"]
+# Request-body DLP (policy dlp_rules; engine crate middleware/dlp). Without
+# it, requests in a dlp rule's scope that have a body are refused.
+dlp = ["dep:ptproxy-mw-dlp"]
+# Via: 1.1 ptproxy on requests sent upstream (crate middleware/via)
+mw-via = ["dep:ptproxy-mw-via"]
+# X-Request-Id: <access record id> on requests sent upstream (function)
+mw-request-id = []
+# X-Content-Type-Options: nosniff on responses that lack it (function)
+mw-nosniff = []
+# TRACE answered 405 here, never sent to origins (cross-site tracing) (function)
+mw-no-trace = []
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+# property tests (src/proptests.rs): front ends alike, vectors for the Go mirror
+proptest = { version = "1", default-features = false, features = ["std"] }

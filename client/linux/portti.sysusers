@@ -1,0 +1,4 @@
+# /usr/lib/sysusers.d/portti.conf: _portti runs portti-agent; group portti = who may
+# use the agent (root always may). Add people with: usermod -aG portti NAME
+g portti    -
+u _portti   -:portti  "portti client agent"  /nonexistent  /usr/sbin/nologin

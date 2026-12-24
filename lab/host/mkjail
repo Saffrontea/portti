@@ -1,0 +1,58 @@
+#!/bin/sh
+# usage: mkjail <name> <id 2-254> [<bridge>:<addr/prefix>[:<gateway>] ...]
+#   default iface: bridge0:10.0.0.<id>/24:10.0.0.1
+#   k-th iface uses epair unit <id*10+k> (epair<unit>a on host bridge, epair<unit>b in jail)
+# example: mkjail ptgw 2 bridge0:10.0.0.2/24:10.0.0.1 bridge1:10.1.0.1/24
+set -eu
+[ $# -ge 2 ] || { echo "usage: mkjail <name> <id 2-254> [<bridge>:<addr/prefix>[:<gw>] ...]" >&2; exit 2; }
+name=$1; id=$2; shift 2
+case $id in ''|*[!0-9]*) echo "id must be numeric" >&2; exit 2;; esac
+[ "$id" -ge 2 ] && [ "$id" -le 254 ] || { echo "id must be 2-254" >&2; exit 2; }
+[ $# -gt 0 ] || set -- "bridge0:10.0.0.${id}/24:10.0.0.1"
+[ $# -le 10 ] || { echo "max 10 interfaces" >&2; exit 2; }
+J=/usr/local/jails; T=$J/templates/15.1-RELEASE; D=$J/containers/$name
+[ -e "$D" ] && { echo "$D already exists" >&2; exit 1; }
+grep -qs "\$id = \"$id\";" /etc/jail.conf.d/*.conf && { echo "id $id already used" >&2; exit 1; }
+for spec; do
+  br=${spec%%:*}
+  ifconfig "$br" >/dev/null 2>&1 || { echo "no such bridge: $br" >&2; exit 1; }
+done
+
+rc=""; conf=""; k=0; gw=""
+for spec; do
+  br=${spec%%:*}; rest=${spec#*:}; addr=${rest%%:*}
+  [ "$rest" != "$addr" ] && gw=${rest#*:}
+  u=$((id * 10 + k))
+  rc="${rc}ifconfig_epair${u}b=\"inet ${addr}\"
+"
+  conf="${conf}  vnet.interface += \"epair${u}b\";
+  exec.prestart += \"/sbin/ifconfig epair${u} create up\";
+  exec.prestart += \"/sbin/ifconfig epair${u}a up descr jail:\${name}:${k}\";
+  exec.prestart += \"/sbin/ifconfig ${br} addm epair${u}a\";
+  exec.poststop += \"/sbin/ifconfig epair${u}a destroy\";
+"
+  k=$((k + 1))
+done
+
+mkdir -p "$D"
+tar -C "$T" -cf - . | tar -C "$D" -xpf -
+cp /etc/localtime "$D/etc/localtime"
+# the host's own upstream resolvers (local_unbound forwards to them; 127.0.0.1 is not reachable from a jail)
+{ awk '/forward-addr:/ {print "nameserver " $2}' /var/unbound/forward.conf 2>/dev/null; echo "nameserver 8.8.8.8"; } > "$D/etc/resolv.conf"
+{
+  echo "hostname=\"$name\""
+  printf '%s' "$rc"
+  [ -n "$gw" ] && echo "defaultrouter=\"$gw\""
+  echo 'sendmail_enable="NONE"'
+  echo 'syslogd_flags="-ss"'
+  echo 'clear_tmp_enable="YES"'
+} > "$D/etc/rc.conf"
+{
+  echo "$name {"
+  echo "  \$id = \"$id\";"
+  echo "  vnet;"
+  printf '%s' "$conf"
+  echo "}"
+} > /etc/jail.conf.d/$name.conf
+echo "created $name: $*"
+echo "start: service jail start $name"

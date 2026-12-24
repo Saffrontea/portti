@@ -1,0 +1,19 @@
+[package]
+name = "ptcollect"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ptcollect"
+path = "src/main.rs"
+
+[dependencies]
+ptlog-store.workspace = true
+ptlog-serve.workspace = true
+portti-apitoken.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true

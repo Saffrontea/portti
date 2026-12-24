@@ -1,0 +1,39 @@
+#!/bin/sh
+# PROVIDE: ptorgweb
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=ptorgweb
+rcvar=ptorgweb_enable
+load_rc_config $name
+: ${ptorgweb_enable:=NO}
+: ${ptorgweb_args:="-listen 10.0.0.8:8080 -ptorg http://127.0.0.1:8091"}
+# org admins' browsers; it holds no token of any service
+: ${ptorgweb_log:=/var/log/ptorgweb.log}
+: ${ptorgweb_runas:=ptorgweb}   # not ${name}_user: rc.subr would already run daemon(8) as that user
+pidfile=/var/run/ptorgweb/${name}.pid
+procname=/usr/local/bin/ptorgweb
+command=/usr/sbin/daemon
+# daemon(8) switches to the user (-u) before writing the pidfile and opening
+# the log: both must be writable by that user
+command_args="-f -u ${ptorgweb_runas} -p ${pidfile} -o ${ptorgweb_log} -t ${name} ${procname} ${ptorgweb_args}"
+start_precmd="ptorgweb_prestart"
+ptorgweb_prestart()
+{
+	install -d -o ${ptorgweb_runas} /var/run/ptorgweb
+	touch ${ptorgweb_log} && chown ${ptorgweb_runas} ${ptorgweb_log}
+}
+# daemon(8) with -p: "stop" kills the child, and the supervisor exits a moment
+# later still holding the pidfile lock; a "start" in between fails with
+# "process already running". Wait (up to 5 s) for the supervisor to be gone.
+stop_postcmd="portti_wait_supervisor"
+portti_wait_supervisor()
+{
+	i=0
+	while pgrep -q -f "^daemon: ${name}\[" && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+}
+
+run_rc_command "$1"

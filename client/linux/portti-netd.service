@@ -1,0 +1,31 @@
+# portti client, privileged half: the device's WireGuard key and the tunnel
+# (address, routes, DNS, connector filter), re-applied at start. Talks only
+# to portti-agent (the socket belongs to _portti) and does no network I/O itself.
+# The Linux counterpart of portti_netd.rc.
+[Unit]
+Description=portti client tunnel (privileged half)
+Wants=network-online.target
+After=network-online.target
+Before=portti-agent.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/portti-netd --socket /run/portti/netd.sock --dir /var/lib/portti/netd --agent _portti
+Restart=on-failure
+RestartSec=1
+# /run/portti holds the agent's directory too: kept across netd restarts
+RuntimeDirectory=portti
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=portti/netd
+StateDirectoryMode=0700
+# root: it configures interfaces, routes, nftables and the resolver
+# (systemd-resolved, or /etc/resolv.conf when there is none), so the
+# file system stays writable; it never needs homes or a shared /tmp
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+
+[Install]
+WantedBy=multi-user.target
