@@ -45,6 +45,11 @@ type IdleH1 = (String, http1::SendRequest<UpBody>);
 
 const MAX_LOGGED_PATH: usize = 256;
 const MAX_IDLE_H1: usize = 8;
+/// HTTP/1.1 requests at once to the origin, per client connection (each on
+/// a connection of its own; like a browser's per-host limit): the rest wait
+/// for one to finish. So an h2 client's streams fan out to an h1 origin in
+/// parallel, but never to an unbounded number of connections.
+const MAX_H1_INFLIGHT: usize = 8;
 /// Connection-specific headers: never forwarded (and illegal in h2).
 const HOP: &[&str] = &[
     "connection",
@@ -571,6 +576,8 @@ pub struct Conn {
     base: Access,
     proto: tokio::sync::Mutex<Proto>,
     h1_idle: Arc<Mutex<Vec<IdleH1>>>,
+    /// MAX_H1_INFLIGHT: a permit per HTTP/1.1 request in flight
+    h1_slots: Arc<tokio::sync::Semaphore>,
     requests: AtomicU64,
     /// Client-side bytes of all requests: (in, out).
     totals: Arc<(AtomicU64, AtomicU64)>,
@@ -767,6 +774,7 @@ impl Conn {
             base,
             proto: tokio::sync::Mutex::new(Proto::Unknown),
             h1_idle: Arc::new(Mutex::new(Vec::new())),
+            h1_slots: Arc::new(tokio::sync::Semaphore::new(MAX_H1_INFLIGHT)),
             requests: AtomicU64::new(0),
             totals: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
             alive: Arc::new(()),
@@ -1273,6 +1281,17 @@ impl Conn {
         }
     }
 
+    /// An idle pooled HTTP/1.1 connection still open, if there is one.
+    fn idle_h1(&self) -> Option<(String, http1::SendRequest<UpBody>)> {
+        let mut v = self.h1_idle.lock().unwrap();
+        while let Some((id, s)) = v.pop() {
+            if !s.is_closed() {
+                return Some((id, s));
+            }
+        }
+        None
+    }
+
     /// A WebSocket handshake to the origin over a connection of its own.
     async fn send_ws(
         &self,
@@ -1697,33 +1716,69 @@ impl Conn {
             // a fresh HTTP/1.1 connection, never pooled (a 101 takes it over)
             return self.send_ws(parts, body, path).await;
         }
+        let mut h1_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
 
+        // The lock is held across a connect only while the origin's protocol
+        // is unknown (or its h2/h3 connection is gone): the requests behind
+        // wait to share what it finds. An h1 origin takes one connection per
+        // request in flight: those are opened outside the lock, in parallel,
+        // up to MAX_H1_INFLIGHT.
+        enum Pick {
+            Use(Fresh, String),
+            H1,
+            Connect,
+        }
         let mut proto = self.proto.lock().await;
-        let reuse = match &*proto {
-            Proto::H2(id, s) if !s.is_closed() => Some((Fresh::H2(s.clone()), id.clone())),
+        let pick = match &*proto {
+            Proto::H2(id, s) if !s.is_closed() => Pick::Use(Fresh::H2(s.clone()), id.clone()),
             Proto::H3(id, s) if !s.closed.load(Ordering::Relaxed) => {
-                Some((Fresh::H3(s.clone()), id.clone()))
+                Pick::Use(Fresh::H3(s.clone()), id.clone())
             }
-            Proto::H1 => {
-                let idle = self.h1_idle.lock().unwrap().pop();
-                match idle {
-                    Some((id, s)) if !s.is_closed() => Some((Fresh::H1(s), id)),
-                    _ => None,
-                }
-            }
-            _ => None,
+            Proto::H1 => Pick::H1,
+            _ => Pick::Connect,
         };
-        let fresh = reuse.is_none();
-        let (sender, up) = match reuse {
-            Some(x) => x,
-            None => self.connect().await?,
-        };
-        *proto = match &sender {
+        let proto_of = |s: &Fresh, up: &String| match s {
             Fresh::H2(s) => Proto::H2(up.clone(), s.clone()),
             Fresh::H1(_) => Proto::H1,
             Fresh::H3(s) => Proto::H3(up.clone(), s.clone()),
         };
-        drop(proto);
+        let (sender, up, fresh) = match pick {
+            Pick::Use(s, id) => {
+                drop(proto);
+                (s, id, false)
+            }
+            Pick::Connect => {
+                let (s, up) = self.connect().await?;
+                *proto = proto_of(&s, &up);
+                drop(proto);
+                (s, up, true)
+            }
+            Pick::H1 => {
+                drop(proto);
+                let permit = self
+                    .h1_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("never closed");
+                h1_permit = Some(permit);
+                match self.idle_h1() {
+                    Some((id, s)) => (Fresh::H1(s), id, false),
+                    None => {
+                        let (s, up) = self.connect().await?;
+                        if !matches!(s, Fresh::H1(_)) {
+                            // the origin moved on (h2 offered now, or h3 learned)
+                            *self.proto.lock().await = proto_of(&s, &up);
+                        }
+                        (s, up, true)
+                    }
+                }
+            }
+        };
+        if matches!(sender, Fresh::H1(_)) && h1_permit.is_none() {
+            // the request that found the origin speaks h1 counts too
+            h1_permit = self.h1_slots.clone().acquire_owned().await.ok();
+        }
 
         let how = if fresh { "ok" } else { "reused" };
         let failed = |what: &str, e: &dyn std::fmt::Display| {
@@ -1771,10 +1826,13 @@ impl Conn {
                     d.on_connection(c.clone()); // a block closes this connection
                 }
                 let resp = s.send_request(r).await.map_err(|e| failed("h1", &e))?;
-                // back to the pool once this response body has been consumed
+                // back to the pool once this response body has been consumed;
+                // its slot is free then too
                 let idle = self.h1_idle.clone();
                 let id = up.clone();
+                let permit = h1_permit.take();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if s.ready().await.is_ok() {
                         let mut v = idle.lock().unwrap();
                         if v.len() < MAX_IDLE_H1 {

@@ -321,7 +321,7 @@ subgraph FW2["allowed exchange: Conn::forward"]
   DLPBLK["abort upstream (h1 close / h2 RST_STREAM / h3 reset)<br/>403 block page; record counts only"]
   CONN{"alt-svc h3 known<br/>for host:port?"}
   H3["broker UDP → QUIC h3 upstream<br/>origin failure → mark broken, TCP"]
-  TCPU["broker TCP (SO_SETFIB for org apps)<br/>nbtls connect, verify /etc/ssl/certs<br/>ALPN h2 (shared) / h1 pool of 8"]
+  TCPU["broker TCP (SO_SETFIB for org apps)<br/>nbtls connect, verify /etc/ssl/certs<br/>ALPN h2 (shared) / h1: one per request in flight,<br/>opened in parallel, ≤ 8 at once, 8 kept idle"]
   BADCERT["502 upstream certificate rejected"]
   RESPH["response head"]
   MWRESP["middlewares on_response (reversed)<br/>nosniff ..."]

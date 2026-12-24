@@ -111,6 +111,11 @@ Policy:
   cached 24h, one shared P-256 key) → TLS accept (ALPN `http/1.1` only) → read one request → policy with path →
   broker connect → TLS to origin, verified against `/etc/ssl/certs` (loaded before `cap_enter`) → relay
   with `Connection: close` (one request per connection, each one logged).
+- Upstream connections per client connection: an h2 (or h3) origin gets one, shared by all requests; an
+  HTTP/1.1 origin one per request in flight, opened in parallel (only the first connect, which finds the
+  origin's protocol, makes the others wait), at most 8 requests at once (the rest wait for one to finish), and
+  up to 8 idle ones kept for reuse. So an h2 client's streams reach an h1 origin in parallel, never through an
+  unbounded number of connections.
 - WebSocket (HTTP/1.1 `Upgrade: websocket`, inspected TLS and plain HTTP): the handshake is decided like any
   request (host, path, headers, method, response rules on the 101), sent to the origin over an HTTP/1.1
   connection of its own (ALPN `http/1.1`, never pooled) with `Upgrade`/`Connection` kept, and after the 101 both
