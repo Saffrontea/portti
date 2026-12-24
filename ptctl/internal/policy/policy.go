@@ -99,7 +99,7 @@ const (
 type Req struct {
 	Path    string
 	Method  string
-	Headers map[string]string
+	Headers map[string][]string // lower-cased name -> the values of its field lines
 }
 
 // ResponseRule mirrors ptproxy's response-phase rule (policy.rs ResponseRule):
@@ -883,6 +883,24 @@ func PathMatches(pattern, path string) bool {
 // HeaderValueMatches mirrors ptproxy: *substr* / prefix* / *suffix / exact,
 // ASCII case-insensitive. "" and "*" match any value (presence is tested by
 // the caller, which only calls this once the header exists).
+// HeaderValuesMatch mirrors ptproxy's header_values_match: present, and the
+// pattern matches one field line or one comma-separated element of one.
+func HeaderValuesMatch(pattern string, values []string) bool {
+	for _, v := range values {
+		if HeaderValueMatches(pattern, v) {
+			return true
+		}
+		if strings.Contains(v, ",") {
+			for _, e := range strings.Split(v, ",") {
+				if HeaderValueMatches(pattern, strings.TrimSpace(e)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func HeaderValueMatches(pattern, value string) bool {
 	if pattern == "" || pattern == "*" {
 		return true
@@ -1292,8 +1310,7 @@ func (r *Rule) matchesRequest(req Req) fit {
 			unknown = true
 		} else {
 			for name, pat := range r.RequestHeaders {
-				v, present := req.Headers[name]
-				if !present || !HeaderValueMatches(pat, v) {
+				if !HeaderValuesMatch(pat, req.Headers[name]) {
 					return fitNo
 				}
 			}

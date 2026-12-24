@@ -284,15 +284,22 @@ impl Tls {
     }
 
     /// TLS to the origin with SNI + hostname verification.
+    /// `h1_only`: offer only http/1.1 (an HTTP/1.1 Upgrade, e.g. WebSocket).
     pub async fn connect(
         &self,
         tcp: TcpStream,
         host: &str,
+        h1_only: bool,
     ) -> Result<TlsStream<TcpStream>, String> {
         let ssl = self
             .connector
             .configure()
-            .and_then(|c| c.into_ssl(host))
+            .and_then(|mut c| {
+                if h1_only {
+                    c.set_alpn_protos(b"\x08http/1.1")?;
+                }
+                c.into_ssl(host)
+            })
             .map_err(e("upstream ssl"))?;
         // nbtls's error text carries OpenSSL's reason, e.g. "certificate verify failed"
         TlsStream::connect(ssl, tcp, self.legs.upstream_ktls)

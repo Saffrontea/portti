@@ -76,6 +76,32 @@ impl DlpState {
         *self.conn.lock().unwrap() = Some(cut);
     }
 
+    /// The DLP view of a WebSocket's messages so far (ws.rs).
+    #[cfg(feature = "dlp")]
+    pub fn websocket(
+        &self,
+        scanned: u64,
+        released: u64,
+        findings: Vec<(String, u64)>,
+        fired: &[(String, ptproxy_mw_dlp::Action)],
+    ) {
+        let mut s = self.s.lock().unwrap();
+        s.scanned = scanned;
+        s.released = released;
+        s.findings = findings;
+        s.rules = fired.iter().map(|(n, _)| n.clone()).collect();
+        s.action = fired.iter().map(|(_, a)| *a).max().map(|a| a.as_str());
+    }
+
+    /// A block rule stopped a WebSocket (ws.rs).
+    pub fn set_blocked(&self, rule: &str) {
+        let mut s = self.s.lock().unwrap();
+        s.blocked = Some(rule.to_string());
+        s.action = Some("block");
+        drop(s);
+        self.blocked.notify_waiters();
+    }
+
     /// Bytes passed on towards the origin; None when the body was not scanned.
     pub fn released(&self) -> Option<u64> {
         let s = self.s.lock().unwrap();
@@ -126,6 +152,37 @@ pub enum Prepared {
     /// Send it through this scanner.
     #[cfg(feature = "dlp")]
     Scan(Box<ptproxy_mw_dlp::Scanner>, Arc<DlpState>),
+}
+
+/// How a WebSocket's messages are handled (`rules`: `Ruleset::dlp_for`
+/// with no method). There is no Content-Encoding to refuse: ptproxy does
+/// not let an extension (permessage-deflate) be negotiated where it scans.
+pub enum WsPrepared {
+    None,
+    /// Refuse the handshake (403): a block rule applies and this ptproxy has no DLP.
+    #[cfg_attr(feature = "dlp", allow(dead_code))]
+    Refuse(String, Arc<DlpState>),
+    #[cfg(feature = "dlp")]
+    Scan(Vec<Arc<ptproxy_mw_dlp::CompiledRule>>, Arc<DlpState>),
+}
+
+pub fn prepare_ws(rules: &[&DlpRule]) -> WsPrepared {
+    if rules.is_empty() {
+        return WsPrepared::None;
+    }
+    #[cfg(feature = "dlp")]
+    {
+        let compiled = rules.iter().filter_map(|r| r.compiled.clone()).collect();
+        WsPrepared::Scan(compiled, Arc::new(DlpState::default()))
+    }
+    #[cfg(not(feature = "dlp"))]
+    match rules.iter().find(|r| r.action == DlpAction::Block) {
+        Some(_) => WsPrepared::Refuse(
+            "dlp:unavailable".into(),
+            DlpState::refused("dlp:unavailable", false, true),
+        ),
+        None => WsPrepared::None,
+    }
 }
 
 /// The rules for this request (`rules`, from `Ruleset::dlp_for`) and its

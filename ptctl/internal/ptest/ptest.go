@@ -39,7 +39,7 @@ func Write(w http.ResponseWriter, r *http.Request, p *policy.Policy, o *policy.O
 	}
 	method := strings.ToUpper(r.URL.Query().Get("method"))
 	// Optional repeated header=name:value params, for testing request-header rules.
-	var headers map[string]string
+	var headers map[string][]string
 	for _, h := range r.URL.Query()["header"] {
 		n, v, ok := strings.Cut(h, ":")
 		if !ok {
@@ -47,12 +47,13 @@ func Write(w http.ResponseWriter, r *http.Request, p *policy.Policy, o *policy.O
 			return
 		}
 		if headers == nil {
-			headers = map[string]string{}
+			headers = map[string][]string{}
 		}
-		headers[strings.ToLower(strings.TrimSpace(n))] = strings.TrimSpace(v)
+		k := strings.ToLower(strings.TrimSpace(n))
+		headers[k] = append(headers[k], strings.TrimSpace(v)) // repeated: one field line each
 	}
 	if headers == nil && (path != "" || method != "") {
-		headers = map[string]string{} // a request: its headers are visible (none given)
+		headers = map[string][]string{} // a request: its headers are visible (none given)
 	}
 	rs := p.Scope(o)
 	req := policy.Req{Path: path, Method: method, Headers: headers}

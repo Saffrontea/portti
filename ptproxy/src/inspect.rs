@@ -103,9 +103,11 @@ fn format_authority(host: &str, port: u16, scheme: Scheme) -> String {
 
 /// Lets policy rules match on an inspected request's headers.
 impl crate::policy::HeaderSource for HeaderMap {
-    fn header_value(&self, name: &str) -> Option<String> {
-        self.get(name)
+    fn header_values(&self, name: &str) -> Vec<String> {
+        self.get_all(name)
+            .iter()
             .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .collect()
     }
 }
 
@@ -127,6 +129,9 @@ where
         .try_clone_to_owned()
         .ok()
         .map(Arc::new);
+    // TLS and HTTP run on an owned dup of the socket (the caller's stays
+    // untouched): an upgraded connection (WebSocket) outlives this call
+    let client = owned_dup(client.borrow())?;
     let tls = ctx.tls.accept(&host, client).await?;
     log.ktls = tls.ktls();
     log.tls_version = tls.version();
@@ -157,6 +162,7 @@ where
             .header_read_timeout(Duration::from_secs(30))
             .keep_alive(true)
             .serve_connection(io, svc)
+            .with_upgrades()
             .await
     };
     conn.release_client();
@@ -210,13 +216,14 @@ pub async fn serve_plain(
     let io = TokioIo::new(Rewind {
         head,
         pos: 0,
-        inner: client,
+        inner: owned_dup(client)?,
     });
     let res = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(30))
         .keep_alive(false)
         .serve_connection(io, svc)
+        .with_upgrades()
         .await;
     conn.release_client();
     conn.account(log);
@@ -234,14 +241,132 @@ pub async fn serve_plain(
     Ok(())
 }
 
-/// A socket with bytes already read from it put back in front.
-struct Rewind<'a> {
-    head: Vec<u8>,
-    pos: usize,
-    inner: &'a mut TcpStream,
+/// Both sides of a WebSocket after the 101, counted as they go (also when
+/// one side breaks off). Origin to client is copied. Client to origin is
+/// copied too, or, with `scan`, parsed and scanned (ws.rs): a block, or a
+/// stream that is no WebSocket, closes both sides (1008 / 1002).
+async fn relay<C, O>(c: C, o: O, scan: WsScan, log: &mut Access)
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    O: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(feature = "dlp")]
+    let mut up = scan.map(|(rules, st)| (crate::ws::UpScan::new(rules, st.clone()), st));
+    #[cfg(not(feature = "dlp"))]
+    let mut up: Option<(std::convert::Infallible, ())> = scan.map(|never| match never {});
+    let (mut cr, mut cw) = tokio::io::split(c);
+    let (mut or, mut ow) = tokio::io::split(o);
+    let (mut cbuf, mut obuf) = (vec![0u8; 16 * 1024], vec![0u8; 16 * 1024]);
+    let (mut c_open, mut o_open) = (true, true);
+    let (mut c_in, mut o_out, mut down) = (0u64, 0u64, 0u64);
+    let mut fail: Option<String> = None;
+    while c_open || o_open {
+        tokio::select! {
+            r = cr.read(&mut cbuf), if c_open => match r {
+                Ok(0) => {
+                    c_open = false;
+                    let _ = ow.shutdown().await;
+                }
+                Ok(n) => {
+                    c_in += n as u64;
+                    #[cfg(feature = "dlp")]
+                    let fed = match &mut up {
+                        Some((u, _)) => u.feed(&cbuf[..n]),
+                        None => Ok(cbuf[..n].to_vec()),
+                    };
+                    #[cfg(not(feature = "dlp"))]
+                    let fed: Result<Vec<u8>, std::convert::Infallible> = match &mut up {
+                        Some((never, _)) => match *never {},
+                        None => Ok(cbuf[..n].to_vec()),
+                    };
+                    match fed {
+                        Ok(b) => {
+                            if let Err(e) = ow.write_all(&b).await {
+                                fail = Some(format!("origin: {e}"));
+                                break;
+                            }
+                            o_out += b.len() as u64;
+                        }
+                        #[cfg(feature = "dlp")]
+                        Err(stop) => {
+                            let st = &up.as_ref().expect("only a scanner stops").1;
+                            let _ = cw.write_all(&crate::ws::close(stop.code, &stop.reason, false)).await;
+                            let _ = ow.write_all(&crate::ws::close(stop.code, &stop.reason, true)).await;
+                            let _ = (cw.shutdown().await, ow.shutdown().await);
+                            match stop.rule {
+                                Some(rule) => {
+                                    st.set_blocked(&rule);
+                                    log.action = "block";
+                                    log.rule = rule;
+                                }
+                                None => fail = Some(stop.reason),
+                            }
+                            (log.client_end, log.origin_end) = ("closed", "cancel");
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    fail = Some(format!("client: {e}"));
+                    break;
+                }
+            },
+            r = or.read(&mut obuf), if o_open => match r {
+                Ok(0) => {
+                    o_open = false;
+                    let _ = cw.shutdown().await;
+                }
+                Ok(n) => {
+                    if let Err(e) = cw.write_all(&obuf[..n]).await {
+                        fail = Some(format!("client: {e}"));
+                        break;
+                    }
+                    down += n as u64;
+                }
+                Err(e) => {
+                    fail = Some(format!("origin: {e}"));
+                    break;
+                }
+            },
+        }
+    }
+    (log.bytes_up, log.bytes_down) = (c_in, down);
+    log.origin_bytes_out = Some(o_out);
+    match fail {
+        Some(e) => {
+            log.error = Some(format!("websocket: {e}"));
+            if log.client_end.is_empty() {
+                (log.client_end, log.origin_end) = ("error", "cancel");
+            }
+        }
+        None if log.client_end.is_empty() => {
+            (log.client_end, log.origin_end) = ("closed", "closed")
+        }
+        None => {}
+    }
 }
 
-impl tokio::io::AsyncRead for Rewind<'_> {
+/// A second descriptor for the client's socket, owned (an upgraded
+/// connection is handed to a task that outlives the call).
+fn owned_dup(s: &TcpStream) -> Result<TcpStream, String> {
+    let fd = s
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| format!("dup: {e}"))?;
+    let std = std::net::TcpStream::from(fd);
+    std.set_nonblocking(true).map_err(|e| e.to_string())?;
+    TcpStream::from_std(std).map_err(|e| e.to_string())
+}
+
+/// A socket with bytes already read from it put back in front.
+struct Rewind {
+    head: Vec<u8>,
+    pos: usize,
+    inner: TcpStream,
+}
+
+impl tokio::io::AsyncRead for Rewind {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -258,23 +383,23 @@ impl tokio::io::AsyncRead for Rewind<'_> {
             }
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut *self.inner).poll_read(cx, buf)
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
-impl tokio::io::AsyncWrite for Rewind<'_> {
+impl tokio::io::AsyncWrite for Rewind {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         b: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut *self.inner).poll_write(cx, b)
+        Pin::new(&mut self.inner).poll_write(cx, b)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_flush(cx)
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_shutdown(cx)
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -532,6 +657,36 @@ impl ReqStats {
 enum Outcome {
     Local(Response<Full<Bytes>>),
     Origin(http::response::Parts, RespBody, Option<(u64, String)>),
+    /// The origin switched protocols (101, WebSocket): its side, to be
+    /// joined with the client's once both have upgraded; the DLP the
+    /// client's messages go through, if any applies.
+    Upgrade(http::response::Parts, hyper::upgrade::OnUpgrade, WsScan),
+}
+
+/// The DLP rules a WebSocket's client messages are scanned with (ws.rs).
+#[cfg(feature = "dlp")]
+type WsScan = Option<(
+    Vec<Arc<ptproxy_mw_dlp::CompiledRule>>,
+    Arc<crate::dlp::DlpState>,
+)>;
+#[cfg(not(feature = "dlp"))]
+type WsScan = Option<std::convert::Infallible>;
+
+/// An HTTP/1.1 WebSocket handshake (RFC 6455 4.1): GET, `Connection:
+/// upgrade`, `Upgrade: websocket`. Other upgrades (h2c, ...) are not carried:
+/// their headers are hop-by-hop and dropped as before.
+fn is_websocket(method: &http::Method, version: Version, h: &HeaderMap) -> bool {
+    let token = |name: http::header::HeaderName, want: &str| {
+        h.get_all(name).iter().any(|v| {
+            v.as_bytes()
+                .split(|&b| b == b',')
+                .any(|t| t.trim_ascii().eq_ignore_ascii_case(want.as_bytes()))
+        })
+    };
+    method == http::Method::GET
+        && version == Version::HTTP_11
+        && token(http::header::CONNECTION, "upgrade")
+        && token(http::header::UPGRADE, "websocket")
 }
 
 /// A request that failed on the way to the origin.
@@ -669,7 +824,12 @@ impl Conn {
         .take(MAX_LOGGED_PATH)
         .collect();
         let stats = Arc::new(ReqStats::default());
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
+        let client_up = if is_websocket(&parts.method, parts.version, &parts.headers) {
+            parts.extensions.remove::<hyper::upgrade::OnUpgrade>()
+        } else {
+            None
+        };
         let body = Counted {
             inner: body,
             stats: stats.clone(),
@@ -695,6 +855,9 @@ impl Conn {
                 (parts, body.map_err(|never| match never {}).boxed(), None)
             }
             Outcome::Origin(parts, body, cap) => (parts, body, cap),
+            Outcome::Upgrade(parts, origin_up, scan) => {
+                return self.tunnel(log, parts, client_up, origin_up, scan);
+            }
         };
         let mut log = log;
         log.status = Some(parts.status.as_u16());
@@ -861,6 +1024,8 @@ impl Conn {
     async fn forward(&self, req: Request<UpBody>, path: &str, log: &mut Access) -> Outcome {
         let version = req.version();
         let (mut parts, body) = req.into_parts();
+        // decided like any request; carried on an HTTP/1.1 connection of its own
+        let ws = is_websocket(&parts.method, version, &parts.headers);
         let mut state = http::Extensions::new();
         let mut up_path = path.to_string();
         if !self.ctx.mw.is_empty() {
@@ -887,6 +1052,36 @@ impl Conn {
             };
         }
 
+        // DLP for a WebSocket: what the client sends after the 101 is scanned
+        // per message (ws.rs), by every rule in scope whatever its methods.
+        #[cfg_attr(not(feature = "dlp"), allow(unused_mut))]
+        let mut ws_scan: WsScan = None;
+        if ws {
+            let prepared = {
+                let pol = self.ctx.policy();
+                let who = log.who(&pol);
+                let rs = pol.scope(who.org);
+                let cats = self
+                    .ctx
+                    .phase_categories(rs, &self.host, rs.dlp_by_category);
+                crate::dlp::prepare_ws(&rs.dlp_for(&self.host, &cats, path, None, who.user))
+            };
+            match prepared {
+                crate::dlp::WsPrepared::None => {}
+                crate::dlp::WsPrepared::Refuse(rule, st) => {
+                    log.dlp = Some(st);
+                    return self.dlp_block(log, rule);
+                }
+                #[cfg(feature = "dlp")]
+                crate::dlp::WsPrepared::Scan(rules, st) => {
+                    // no extension (permessage-deflate): the scanner reads messages as sent
+                    parts.headers.remove("sec-websocket-extensions");
+                    log.dlp = Some(st.clone());
+                    ws_scan = Some((rules, st));
+                }
+            }
+        }
+
         // DLP: the body as it goes upstream (after the middlewares).
         #[cfg_attr(not(feature = "dlp"), allow(unused_mut))]
         let mut body = body;
@@ -900,7 +1095,13 @@ impl Conn {
                 let cats = self
                     .ctx
                     .phase_categories(rs, &self.host, rs.dlp_by_category);
-                let rules = rs.dlp_for(&self.host, &cats, path, parts.method.as_str(), who.user);
+                let rules = rs.dlp_for(
+                    &self.host,
+                    &cats,
+                    path,
+                    Some(parts.method.as_str()),
+                    who.user,
+                );
                 crate::dlp::prepare(&rules, &parts.headers)
             };
             match prepared {
@@ -922,11 +1123,11 @@ impl Conn {
 
         log.connect = "pending"; // for a client that leaves while we connect
         let sent = match &dlp_watch {
-            None => self.send(req, &up_path, None).await,
+            None => self.send(req, &up_path, None, ws).await,
             Some(st) => {
                 // A blocked body fails the upstream request; if that does not
                 // end it (an h3 origin may not answer a reset), stop waiting.
-                let send = self.send(req, &up_path, Some(st.as_ref()));
+                let send = self.send(req, &up_path, Some(st.as_ref()), ws);
                 tokio::pin!(send);
                 tokio::select! {
                     r = &mut send => r,
@@ -1034,6 +1235,32 @@ impl Conn {
 
                 strip_hop(&mut parts.headers);
                 parts.version = version;
+                if ws && parts.status == StatusCode::SWITCHING_PROTOCOLS {
+                    if ws_scan.is_some() && parts.headers.contains_key("sec-websocket-extensions") {
+                        // not offered: the messages could not be read as sent
+                        log.origin_end = "cancel";
+                        log.error = Some(
+                            "websocket: the origin chose an extension ptproxy did not offer".into(),
+                        );
+                        drop(body);
+                        return self.local(
+                            log,
+                            text(502, "ptproxy: websocket extension not offered\n".into()),
+                        );
+                    }
+                    if let Some(up) = parts.extensions.remove::<hyper::upgrade::OnUpgrade>() {
+                        parts.headers.insert(
+                            http::header::CONNECTION,
+                            HeaderValue::from_static("upgrade"),
+                        );
+                        parts
+                            .headers
+                            .insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
+                        log.upgrade = Some("websocket");
+                        drop(body);
+                        return Outcome::Upgrade(parts, up, ws_scan);
+                    }
+                }
                 Outcome::Origin(parts, body, cap)
             }
             Err(e) => {
@@ -1044,6 +1271,96 @@ impl Conn {
                 self.local(log, text(e.status, format!("ptproxy: {}\n", e.msg)))
             }
         }
+    }
+
+    /// A WebSocket handshake to the origin over a connection of its own.
+    async fn send_ws(
+        &self,
+        parts: http::request::Parts,
+        body: UpBody,
+        path: &str,
+    ) -> Result<(Response<RespBody>, &'static str, String, bool), SendErr> {
+        let (sender, up) = self.connect_any(true).await?;
+        let failed = |what: &str, e: &dyn std::fmt::Display| {
+            SendErr::on(&up, "ok", format!("upstream {what}: {e}"), ("reset", None))
+        };
+        let Fresh::H1(mut s) = sender else {
+            return Err(failed("websocket", &"origin not on HTTP/1.1"));
+        };
+        let mut headers = parts.headers;
+        strip_hop(&mut headers);
+        headers.insert(
+            http::header::CONNECTION,
+            HeaderValue::from_static("upgrade"),
+        );
+        headers.insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(
+            HOST,
+            HeaderValue::from_str(&self.authority()).map_err(|e| failed("host", &e))?,
+        );
+        let mut r = Request::builder()
+            .method(parts.method)
+            .uri(path)
+            .version(Version::HTTP_11)
+            .body(body)
+            .map_err(|e| failed("request", &e))?;
+        *r.headers_mut() = headers;
+        s.ready().await.map_err(|e| failed("h1", &e))?;
+        let resp = s.send_request(r).await.map_err(|e| failed("h1", &e))?;
+        Ok((
+            resp.map(|b| b.map_err(BoxError::from).boxed()),
+            "h1",
+            up,
+            true,
+        ))
+    }
+
+    /// The origin answered 101: once the client's side has switched too,
+    /// relay bytes both ways until either ends; the request's record is
+    /// written then, with what went each way.
+    fn tunnel(
+        &self,
+        mut log: Access,
+        parts: http::response::Parts,
+        client_up: Option<hyper::upgrade::OnUpgrade>,
+        origin_up: hyper::upgrade::OnUpgrade,
+        scan: WsScan,
+    ) -> Response<RespBody> {
+        log.status = Some(parts.status.as_u16());
+        let empty = || {
+            Full::new(Bytes::new())
+                .map_err(|never| match never {})
+                .boxed()
+        };
+        let Some(client_up) = client_up else {
+            // hyper offers every HTTP/1.1 request the upgrade: not expected
+            log.error = Some("websocket: the client side cannot switch protocols".into());
+            log.status = Some(502);
+            (log.client_end, log.origin_end) = ("error", "cancel");
+            log.emit();
+            let mut r = Response::new(empty());
+            *r.status_mut() = StatusCode::BAD_GATEWAY;
+            return r;
+        };
+        let totals = self.totals.clone();
+        tokio::spawn(async move {
+            let joined = tokio::try_join!(
+                async { client_up.await.map_err(|e| format!("client upgrade: {e}")) },
+                async { origin_up.await.map_err(|e| format!("origin upgrade: {e}")) },
+            );
+            match joined {
+                Ok((c, o)) => relay(TokioIo::new(c), TokioIo::new(o), scan, &mut log).await,
+                Err(e) => {
+                    log.error = Some(e);
+                    (log.client_end, log.origin_end) = ("error", "cancel");
+                }
+            }
+            log.origin_bytes_in = Some(log.bytes_down);
+            totals.0.fetch_add(log.bytes_up, Ordering::Relaxed);
+            totals.1.fetch_add(log.bytes_down, Ordering::Relaxed);
+            log.emit();
+        });
+        Response::from_parts(parts, empty())
     }
 
     /// A request body stopped by DLP rule `rule`: the client gets the block page.
@@ -1131,6 +1448,14 @@ impl Conn {
     /// h3 if the origin offered it (and it has not been failing), else TLS
     /// over TCP with h2 or h1. Each attempt is an `upstream` record.
     async fn connect(&self) -> Result<(Fresh, String), SendErr> {
+        self.connect_any(false).await
+    }
+
+    /// `h1_only`: an HTTP/1.1 upgrade (WebSocket): TCP, ALPN http/1.1.
+    async fn connect_any(&self, h1_only: bool) -> Result<(Fresh, String), SendErr> {
+        if h1_only {
+            return self.connect_tcp(true).await;
+        }
         // A private app (or address) is dialed over TCP only: the broker
         // carries no private UDP (that is pf's, anchor portti/pa).
         let private = {
@@ -1165,7 +1490,7 @@ impl Conn {
                 }
             }
         }
-        self.connect_tcp().await
+        self.connect_tcp(false).await
     }
 
     async fn connect_h3(
@@ -1242,7 +1567,7 @@ impl Conn {
         Ok(H3Up { send, closed })
     }
 
-    async fn connect_tcp(&self) -> Result<(Fresh, String), SendErr> {
+    async fn connect_tcp(&self, h1_only: bool) -> Result<(Fresh, String), SendErr> {
         let mut u = Upstream::begin(&self.base.id, &self.host, self.port, "");
         let fail = |u: &mut Upstream, status: u16, msg: String| {
             u.connect = crate::broker::connect_failure(status, &msg);
@@ -1270,7 +1595,7 @@ impl Conn {
             u.proto = "h1";
             return self.handshake(TokioIo::new(tcp), false, u).await;
         }
-        let tls = match self.ctx.tls.connect(tcp, &self.host).await {
+        let tls = match self.ctx.tls.connect(tcp, &self.host, h1_only).await {
             Ok(t) => t,
             Err(m) => return Err(fail(&mut u, 502, m)),
         };
@@ -1352,7 +1677,8 @@ impl Conn {
                     ));
                 }
             };
-            tokio::spawn(async move { watch(u, conn.await) });
+            // with_upgrades: a 101 hands the connection to the caller (WebSocket)
+            tokio::spawn(async move { watch(u, conn.with_upgrades().await) });
             Ok((Fresh::H1(s), id))
         }
     }
@@ -1364,8 +1690,13 @@ impl Conn {
         req: Request<UpBody>,
         path: &str,
         dlp: Option<&crate::dlp::DlpState>,
+        ws: bool,
     ) -> Result<(Response<RespBody>, &'static str, String, bool), SendErr> {
         let (parts, body) = req.into_parts();
+        if ws {
+            // a fresh HTTP/1.1 connection, never pooled (a 101 takes it over)
+            return self.send_ws(parts, body, path).await;
+        }
 
         let mut proto = self.proto.lock().await;
         let reuse = match &*proto {
@@ -1763,6 +2094,42 @@ impl Drop for Logged {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an HTTP/1.1 GET with Connection: upgrade and Upgrade: websocket
+    /// (tokens, any case, in lists) is carried as a WebSocket.
+    #[test]
+    fn websocket_handshakes() {
+        let h = |pairs: &[(&str, &str)]| {
+            let mut m = HeaderMap::new();
+            for (n, v) in pairs {
+                m.append(
+                    http::header::HeaderName::from_bytes(n.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            m
+        };
+        let ws = h(&[
+            ("connection", "keep-alive, Upgrade"),
+            ("upgrade", "WebSocket"),
+        ]);
+        assert!(is_websocket(&http::Method::GET, Version::HTTP_11, &ws));
+        assert!(!is_websocket(&http::Method::POST, Version::HTTP_11, &ws));
+        assert!(!is_websocket(&http::Method::GET, Version::HTTP_2, &ws));
+        assert!(
+            !is_websocket(
+                &http::Method::GET,
+                Version::HTTP_11,
+                &h(&[("upgrade", "websocket")])
+            ),
+            "no Connection: upgrade"
+        );
+        assert!(!is_websocket(
+            &http::Method::GET,
+            Version::HTTP_11,
+            &h(&[("connection", "upgrade"), ("upgrade", "h2c")])
+        ));
+    }
 
     #[test]
     fn rejects_conflicting_request_authorities() {

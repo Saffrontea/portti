@@ -83,7 +83,14 @@ func TestRustVectors(t *testing.T) {
 			}
 			continue
 		}
-		d := p.Scope(o).Evaluate(v.Host, HostCats{}, Req{Path: v.Path, Method: v.Method, Headers: v.Headers}, u)
+		var hs map[string][]string // one field line each, as ptproxy's H
+		if v.Headers != nil {
+			hs = map[string][]string{}
+			for k, x := range v.Headers {
+				hs[k] = []string{x}
+			}
+		}
+		d := p.Scope(o).Evaluate(v.Host, HostCats{}, Req{Path: v.Path, Method: v.Method, Headers: hs}, u)
 		if string(d.Action) != v.Action || d.Rule != v.Rule || d.Inner != v.Inner {
 			bad++
 			if bad <= 5 {

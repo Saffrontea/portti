@@ -13,7 +13,9 @@ inspected TLS (`inspect::serve_plain`): same middlewares, response rules and rec
   A rule matches on `hosts` plus optional request-detail axes: `paths`, `methods`
   (`["GET","POST"]`, case-insensitive), `request_headers` (lower-cased name → value
   pattern: `*substr*` / `prefix*` / `*suffix` / exact, ASCII case-insensitive; `""` or
-  `*` = present with any value); all specified header conditions must match (AND).
+  `*` = present with any value); all specified header conditions must match (AND). A header's
+  every field line counts, and every element of a comma list in one (origins see all lines and may
+  read them as one list): a harmless value placed first hides nothing.
   At connection level (CONNECT / SNI: explicit and transparent alike; a CONNECT's own
   method and headers are not the requests inside) these axes are not visible: such a rule
   may apply inside, so evaluation goes on and, if the outcomes left open differ, the most
@@ -109,6 +111,23 @@ Policy:
   cached 24h, one shared P-256 key) → TLS accept (ALPN `http/1.1` only) → read one request → policy with path →
   broker connect → TLS to origin, verified against `/etc/ssl/certs` (loaded before `cap_enter`) → relay
   with `Connection: close` (one request per connection, each one logged).
+- WebSocket (HTTP/1.1 `Upgrade: websocket`, inspected TLS and plain HTTP): the handshake is decided like any
+  request (host, path, headers, method, response rules on the 101), sent to the origin over an HTTP/1.1
+  connection of its own (ALPN `http/1.1`, never pooled) with `Upgrade`/`Connection` kept, and after the 101 both
+  sides are joined until either ends. Where DLP rules apply (every rule in scope, whatever its `methods`: a
+  message is data going upstream like a body; an `allow` with `methods` exempts no message), each message the
+  client sends is scanned (`src/ws.rs`): frames parsed and unmasked, one scanner per message, what it releases
+  sent on as fragments of the same message (RFC 6455 5.4), so no byte of a match reaches the origin; a block
+  closes both sides with 1008 (`rule` = the DLP rule, `proxy.dlp` as for bodies), a stream that is no valid
+  client WebSocket with 1002. `Sec-WebSocket-Extensions` is removed from the handshake there (no
+  permessage-deflate to hide messages in); an origin that answers with one anyway gets 502. Origin to client is
+  copied unchanged. One record when the tunnel ends (`proxy.upgrade: "websocket"`).
+- Long-lived responses (SSE and other streams) are passed frame by frame, with no timeout on a body over
+  TCP. Over QUIC (inspected h3, and h3 to origins) quinn's defaults apply: a connection with nothing sent for
+  30 s is closed (no keep-alive PING, so idle connections do not hold the UDP socket budget). An event stream
+  needs a heartbeat (a comment line every ~15 s, as the SSE spec advises for proxies anyway). Not carried: other upgrades (h2c; their headers are
+  dropped as hop-by-hop), WebSocket over HTTP/2 or HTTP/3 (RFC 8441/9220: ptproxy does not advertise extended
+  CONNECT, so browsers open an HTTP/1.1 connection for it).
 - Blocks in inspected TLS get a real 403 page. Bad origin certificate → 502 page
   (`upstream certificate rejected: ...`). `Host` ≠ TLS name → 421. Explicit CONNECT with SNI ≠ CONNECT host →
   dropped (`rule: sni-mismatch`). Transparent TLS/QUIC without SNI is inspected with a leaf for the destination IP

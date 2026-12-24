@@ -294,7 +294,7 @@ func TestPathSpellings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.path, err)
 		}
-		if r := o.Evaluate(c.host, HostCats{}, Req{Path: cp, Method: "GET", Headers: map[string]string{}}, nil).Rule; r != c.want {
+		if r := o.Evaluate(c.host, HostCats{}, Req{Path: cp, Method: "GET", Headers: map[string][]string{}}, nil).Rule; r != c.want {
 			t.Errorf("%s%s (as %s): got %s want %s", c.host, c.path, cp, r, c.want)
 		}
 	}
@@ -350,6 +350,29 @@ func TestHeaderValueMatches(t *testing.T) {
 	}
 }
 
+// Every field line of a header counts, and every element of a comma list
+// in one (mirrors ptproxy request_headers_see_every_line).
+func TestRequestHeadersSeeEveryLine(t *testing.T) {
+	_, o := parseOrg(t, inOrg(`"default":"allow"`, `"default":"allow","rules":[
+		{"name":"no-admin","action":"block","hosts":["*"],"request_headers":{"x-role":"admin"}},
+		{"name":"no-curl","action":"block","hosts":["*"],"request_headers":{"user-agent":"curl*"}}]`))
+	for _, c := range []struct {
+		h    map[string][]string
+		want string
+	}{
+		{map[string][]string{"x-role": {"user"}}, "default"},
+		{map[string][]string{"x-role": {"user", "admin"}}, "no-admin"},
+		{map[string][]string{"x-role": {"user, admin"}}, "no-admin"},
+		{map[string][]string{"x-role": {"user,admin"}}, "no-admin"},
+		{map[string][]string{"user-agent": {"Mozilla/5.0", "curl/8"}}, "no-curl"},
+		{map[string][]string{"x-role": {"administrator"}}, "default"},
+	} {
+		if r := o.Evaluate("x.example", HostCats{}, Req{Path: "/", Method: "GET", Headers: c.h}, nil).Rule; r != c.want {
+			t.Errorf("%v: got %s want %s", c.h, r, c.want)
+		}
+	}
+}
+
 func TestMethodsAndHeaders(t *testing.T) {
 	_, o := parseOrg(t, inOrg(`"default":"allow"`, `"default":"allow","rules":[
 		{"name":"no-post","action":"block","hosts":["api.example"],"methods":["post","put"]},
@@ -371,7 +394,7 @@ func TestMethodsAndHeaders(t *testing.T) {
 			t.Errorf("Evaluate(%q,%+v)=%s want %s", host, req, r, want)
 		}
 	}
-	none := map[string]string{} // a request without headers (nil: not visible)
+	none := map[string][]string{} // a request without headers (nil: not visible)
 	eq("api.example", Req{Path: "/", Method: "GET", Headers: none}, "default")
 	eq("api.example", Req{Path: "/", Method: "POST", Headers: none}, "no-post")
 	// connection level: a block that may apply inside, decided per request where inspected
@@ -379,18 +402,18 @@ func TestMethodsAndHeaders(t *testing.T) {
 		t.Errorf("connection level: %+v", d)
 	}
 
-	eq("anything.test", Req{Path: "/", Method: "GET", Headers: map[string]string{"user-agent": "curl/8.4.0"}}, "no-curl")
-	eq("anything.test", Req{Path: "/", Method: "GET", Headers: map[string]string{"user-agent": "Mozilla/5.0"}}, "default")
+	eq("anything.test", Req{Path: "/", Method: "GET", Headers: map[string][]string{"user-agent": {"curl/8.4.0"}}}, "no-curl")
+	eq("anything.test", Req{Path: "/", Method: "GET", Headers: map[string][]string{"user-agent": {"Mozilla/5.0"}}}, "default")
 	if d := o.Evaluate("anything.test", HostCats{}, Req{}, nil); d.Rule != "no-curl" || !d.Inner {
 		t.Errorf("headers not visible: %+v", d)
 	}
 	// a visible dimension that does not match settles it even then
-	if d := o.Evaluate("api.example", HostCats{}, Req{Method: "GET", Headers: map[string]string{"user-agent": "Mozilla/5.0"}}, nil); d.Rule != "default" || d.Inner {
+	if d := o.Evaluate("api.example", HostCats{}, Req{Method: "GET", Headers: map[string][]string{"user-agent": {"Mozilla/5.0"}}}, nil); d.Rule != "default" || d.Inner {
 		t.Errorf("visible mismatch: %+v", d)
 	}
 
-	eq("h.example", Req{Headers: map[string]string{"x-flag": "0"}}, "has-x")
-	eq("h.example", Req{Headers: map[string]string{"y": "1"}}, "default")
+	eq("h.example", Req{Headers: map[string][]string{"x-flag": {"0"}}}, "has-x")
+	eq("h.example", Req{Headers: map[string][]string{"y": {"1"}}}, "default")
 }
 
 func TestRejectsBadRequestAxes(t *testing.T) {

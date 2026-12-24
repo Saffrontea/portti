@@ -288,6 +288,8 @@ pub struct Access {
     /// The access token behind Basic credentials on this connection (shown to
     /// the broker with private app dials). Never written to the record.
     pub cred_token: Option<std::sync::Arc<str>>,
+    /// The protocol a request was upgraded to (HTTP/1.1 Upgrade: "websocket").
+    pub upgrade: Option<&'static str>,
     /// Whether that ClientHello named a server (SNI); None where none was read.
     /// Without one, transparent TLS/QUIC to inspect gets a leaf for the IP.
     pub sni: Option<bool>,
@@ -498,6 +500,7 @@ impl Access {
                 "categories": (!self.categories.is_empty()).then_some(&self.categories), "catdb": self.catdb, "warn": self.warn,
                 "tls": if self.tls.is_empty() { "none" } else { self.tls },
                 "response": some_str(self.response), "cut": self.cut, "middleware": self.middleware,
+                "upgrade": self.upgrade,
                 "dlp": self.dlp.as_ref().map(|d| d.record()), "message": self.error,
             }),
         );

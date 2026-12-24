@@ -43,9 +43,12 @@ impl Request {
 /// Lets policy rules match on this request's headers (case-insensitive;
 /// non-UTF-8 values are lossily decoded, which is fine for matching).
 impl crate::policy::HeaderSource for Request {
-    fn header_value(&self, name: &str) -> Option<String> {
-        self.header(name)
-            .map(|v| String::from_utf8_lossy(v).into_owned())
+    fn header_values(&self, name: &str) -> Vec<String> {
+        self.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .collect()
     }
 }
 

@@ -556,10 +556,10 @@ impl Decision<'_> {
     }
 }
 
-/// Case-insensitive lookup of a request header's (first) value.
-/// `name` is already lower-cased.
+/// Case-insensitive lookup of a request header: the values of all its field
+/// lines, in order (empty: absent). `name` is already lower-cased.
 pub trait HeaderSource {
-    fn header_value(&self, name: &str) -> Option<String>;
+    fn header_values(&self, name: &str) -> Vec<String>;
 }
 
 /// What is known about a request when a rule is evaluated. `path`/`method`/
@@ -636,9 +636,8 @@ impl Rule {
                 None => unknown = true,
                 Some(h) => {
                     for (name, pat) in &self.request_headers {
-                        match h.header_value(name) {
-                            Some(v) if header_value_matches(pat, &v) => {}
-                            _ => return Fit::No,
+                        if !header_values_match(pat, &h.header_values(name)) {
+                            return Fit::No;
                         }
                     }
                 }
@@ -1143,13 +1142,16 @@ impl Ruleset {
 
     /// The DLP rules for a request body: every matching one, in order, up
     /// to the first matching `allow` (which exempts from the rest). `cats`:
-    /// the host's categories (empty unless `dlp_by_category`).
+    /// the host's categories (empty unless `dlp_by_category`). `method`:
+    /// None for WebSocket messages, which carry data upstream whatever the
+    /// handshake's method: block/monitor rules apply regardless of their
+    /// `methods`, and only an `allow` without `methods` exempts them.
     pub fn dlp_for(
         &self,
         host: &str,
         cats: &CatSet,
         path: &str,
-        method: &str,
+        method: Option<&str>,
         user: Option<&User>,
     ) -> Vec<&DlpRule> {
         let mut v = Vec::new();
@@ -1162,8 +1164,13 @@ impl Ruleset {
             if !r.paths.is_empty() && !r.paths.iter().any(|p| path_matches(p, path)) {
                 continue;
             }
-            if !r.methods.is_empty() && !r.methods.iter().any(|m| m.eq_ignore_ascii_case(method)) {
-                continue;
+            if !r.methods.is_empty() {
+                match method {
+                    Some(m) if r.methods.iter().any(|x| x.eq_ignore_ascii_case(m)) => {}
+                    Some(_) => continue,
+                    None if r.action == DlpAction::Allow => continue,
+                    None => {}
+                }
             }
             if r.action == DlpAction::Allow {
                 break;
@@ -1369,6 +1376,19 @@ pub fn path_matches(pattern: &str, path: &str) -> bool {
 /// Header value match: `*substr*` / `prefix*` / `*suffix` / exact, ASCII
 /// case-insensitive. `""` and `*` match any value (presence is tested by the
 /// caller, which only calls this once the header exists).
+/// A header (all its field lines) against a value pattern: present, and the
+/// pattern matches one field line or one comma-separated element of one.
+/// Origins see every line, and may read them as one list, so a harmless
+/// value placed first (or first in a list) hides nothing from a block rule.
+pub fn header_values_match(pattern: &str, values: &[String]) -> bool {
+    values.iter().any(|v| {
+        header_value_matches(pattern, v)
+            || (v.contains(',')
+                && v.split(',')
+                    .any(|e| header_value_matches(pattern, e.trim())))
+    })
+}
+
 pub fn header_value_matches(pattern: &str, value: &str) -> bool {
     if pattern.is_empty() || pattern == "*" {
         return true;
@@ -1452,16 +1472,59 @@ mod tests {
     /// Test header source: lower-cased name -> value.
     struct H(Vec<(&'static str, &'static str)>);
     impl HeaderSource for H {
-        fn header_value(&self, name: &str) -> Option<String> {
+        fn header_values(&self, name: &str) -> Vec<String> {
             self.0
                 .iter()
-                .find(|(n, _)| *n == name)
+                .filter(|(n, _)| *n == name)
                 .map(|(_, v)| v.to_string())
+                .collect()
         }
     }
     /// A GET "/" request carrying the given headers (coercion to &dyn happens here).
     fn with(h: &H) -> Req<'_> {
         Req::new(Some("/"), "GET", h)
+    }
+
+    /// Every field line of a header counts, and every element of a comma
+    /// list in one: a harmless value placed first hides nothing.
+    #[test]
+    fn request_headers_see_every_line() {
+        let p = Policy::parse(&in_org(
+            r#""default":"allow""#,
+            r#""default":"allow","rules":[
+                {"name":"no-admin","action":"block","hosts":["*"],"request_headers":{"x-role":"admin"}},
+                {"name":"no-curl","action":"block","hosts":["*"],"request_headers":{"user-agent":"curl*"}}]"#,
+        ))
+        .unwrap();
+        let rs = &org(&p).ruleset;
+        let rule = |h: H| {
+            rs.evaluate("x.example", &NOCATS, Req::new(Some("/"), "GET", &h), None)
+                .rule
+        };
+        assert_eq!(rule(H(vec![("x-role", "user")])), "default");
+        assert_eq!(
+            rule(H(vec![("x-role", "user"), ("x-role", "admin")])),
+            "no-admin",
+            "second line"
+        );
+        assert_eq!(
+            rule(H(vec![("x-role", "user, admin")])),
+            "no-admin",
+            "list element"
+        );
+        assert_eq!(rule(H(vec![("x-role", "user,admin")])), "no-admin");
+        assert_eq!(
+            rule(H(vec![
+                ("user-agent", "Mozilla/5.0"),
+                ("user-agent", "curl/8")
+            ])),
+            "no-curl"
+        );
+        assert_eq!(
+            rule(H(vec![("x-role", "administrator")])),
+            "default",
+            "exact is exact"
+        );
     }
 
     #[test]
@@ -1498,7 +1561,7 @@ mod tests {
         let (alice, bob) = (o.user("alice"), o.user("bob"));
         let names = |h: &str, path: &str, m: &str, u| {
             o.ruleset
-                .dlp_for(h, &CatSet::default(), path, m, u)
+                .dlp_for(h, &CatSet::default(), path, Some(m), u)
                 .iter()
                 .map(|r| r.name.as_str())
                 .collect::<Vec<_>>()
@@ -1516,6 +1579,19 @@ mod tests {
             names("example.org", "/", "GET", bob),
             Vec::<&str>::new(),
             "methods scope (case-insensitive)"
+        );
+        // WebSocket messages (no method): the POST/PUT rule applies to them too
+        let ws = |h: &str, u| {
+            o.ruleset
+                .dlp_for(h, &CatSet::default(), "/", None, u)
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ws("example.org", bob),
+            ["cards"],
+            "methods do not exempt messages"
         );
         assert_eq!(names("other.net", "/", "POST", alice), ["eng-watch"]);
         assert_eq!(
@@ -2468,7 +2544,7 @@ mod category_tests {
         );
         assert_eq!(rule("play.example", &big), "pass");
         let dlp = |h: &str| {
-            rs.dlp_for(h, &rs.classify(Some(&db), h), "/", "POST", None)
+            rs.dlp_for(h, &rs.classify(Some(&db), h), "/", Some("POST"), None)
                 .iter()
                 .map(|r| r.name.as_str())
                 .collect::<Vec<_>>()
@@ -2486,8 +2562,14 @@ mod category_tests {
         );
         // without the category lookup (an empty set) only hosts and fail-closed blocks count
         assert_eq!(
-            rs.dlp_for("casino.example", &CatSet::default(), "/", "POST", None)
-                .len(),
+            rs.dlp_for(
+                "casino.example",
+                &CatSet::default(),
+                "/",
+                Some("POST"),
+                None
+            )
+            .len(),
             1
         );
         // a ruleset with no category-scoped phases needs no lookup

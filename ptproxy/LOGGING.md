@@ -127,6 +127,8 @@ authoritative.
     "response": "origin",            // origin | local (block page, portal redirect, 502 page, …)
     "cut": null,                     // cap | internal | shutdown | null
     "middleware": null,              // the middleware that answered instead of the origin (response: local), or null
+    "upgrade": null,                 // "websocket": the request switched protocols (101); the record is written when the
+                                     //   tunnel ends, bytes_in/bytes_out = what went each way through it
     "dlp": null,                     // request-body DLP, when a dlp rule applied: {rules, action: block|monitor, findings:
                                      //   [{detector, count}], scanned, released (bytes handed on towards the origin: it got
                                      //   at most these), complete, undecoded, unavailable} — never the matched text

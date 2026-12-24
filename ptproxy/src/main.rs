@@ -53,6 +53,8 @@ mod sni;
 mod tls;
 mod transparent;
 mod urlfilter;
+#[cfg(feature = "dlp")]
+mod ws;
 
 use std::ffi::{CStr, CString};
 use std::fs::File;

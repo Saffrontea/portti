@@ -44,8 +44,8 @@ fn hello(host: &str) -> Vec<u8> {
 
 struct H(BTreeMap<String, String>);
 impl HeaderSource for H {
-    fn header_value(&self, name: &str) -> Option<String> {
-        self.0.get(name).cloned()
+    fn header_values(&self, name: &str) -> Vec<String> {
+        self.0.get(name).cloned().into_iter().collect()
     }
 }
 
