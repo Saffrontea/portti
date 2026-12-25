@@ -676,7 +676,13 @@ impl Client {
     pub fn dispatch(&self, method: &str, args: &Value) -> Result<Value> {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
         match method {
-            "login" => self.login(s("user"), s("password")),
+            "login" => {
+                let password = args
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| Error::new(Kind::Invalid, "password is required"))?;
+                self.login(s("user"), password)
+            }
             "session" => self.session(),
             "status" => self.status(),
             "logout" => self.logout(),

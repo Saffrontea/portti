@@ -195,8 +195,9 @@ func (s *server) serveLogs(w http.ResponseWriter, r *http.Request, org string) {
 		}
 		return all[i].ts > all[j].ts
 	})
-	out := make([]json.RawMessage, 0, min(len(all), limit))
-	for _, x := range all[:min(len(all), limit)] {
+	all = all[:min(len(all), limit)]
+	out := make([]json.RawMessage, 0, len(all))
+	for _, x := range all {
 		out = append(out, x.raw)
 	}
 	httpx.WriteJSON(w, http.StatusOK, out)

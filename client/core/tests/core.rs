@@ -369,6 +369,10 @@ fn c_abi() {
         assert_eq!(call("status", None)["ok"]["local"]["user"], "alice");
         assert_eq!(call("nope", None)["error"]["kind"], "invalid");
         assert_eq!(call("login", Some("{not json"))["error"]["kind"], "invalid");
+        assert_eq!(
+            call("login", Some(r#"{"user":"alice"}"#))["error"]["kind"],
+            "invalid"
+        );
         assert_eq!(call("logout", None)["ok"]["logged_out"], true);
         portti_client_free(c);
         // a NULL handle is an error envelope, not a crash

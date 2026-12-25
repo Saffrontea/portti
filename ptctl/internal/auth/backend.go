@@ -110,16 +110,20 @@ type tokenHash struct {
 
 func (*Token) Method() string { return "token" }
 
+const tokenBytes = 24 // random bytes in a token (hex on the wire)
+
 // NewToken returns a fresh random token for enrollment.
 func NewToken() string {
-	b := make([]byte, 24)
+	b := make([]byte, tokenBytes)
 	rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
+// Enroll takes only what NewToken makes: a fast hash is enough for 192
+// random bits, not for a secret somebody chose.
 func (*Token) Enroll(secret string) (json.RawMessage, error) {
-	if len(secret) < 16 {
-		return nil, errors.New("token must be >= 16 chars")
+	if b, err := hex.DecodeString(secret); err != nil || len(b) != tokenBytes {
+		return nil, errors.New("not a generated token")
 	}
 	s := sha512.Sum384([]byte(secret))
 	return json.Marshal(tokenHash{SHA384: hex.EncodeToString(s[:])})

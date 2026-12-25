@@ -319,3 +319,9 @@ func TestWgSites(t *testing.T) {
 		t.Errorf("the org's firewall must cover its wg site:\n%s", main)
 	}
 }
+
+func TestLabelCannotEndItsQuotes(t *testing.T) {
+	if l := label("ptpa", "oaaa", `x" from any`); l != "ptpa:oaaa/x from any" {
+		t.Fatalf("label: %q", l)
+	}
+}

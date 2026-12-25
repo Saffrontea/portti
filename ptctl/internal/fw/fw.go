@@ -48,11 +48,14 @@ const defaultRule = "default"
 // noOrg is the org part of labels of top-level rules.
 const noOrg = "-"
 
+// label is written between double quotes. Policy names cannot hold one
+// (policy.ValidName); it is dropped here too, so that no caller can end the
+// string early and add to the rule.
 func label(kind, org, name string) string {
 	if org == "" {
 		org = noOrg
 	}
-	return kind + ":" + org + "/" + name
+	return strings.ReplaceAll(kind+":"+org+"/"+name, `"`, "")
 }
 
 // orgSources is what pf may take as the org's traffic in the main

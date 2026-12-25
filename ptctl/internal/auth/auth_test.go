@@ -232,6 +232,9 @@ func TestTokenBackendAndStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := tb.(Enroller).Enroll("a passphrase somebody chose"); err == nil {
+		t.Fatal("a chosen secret was enrolled as a token")
+	}
 	var stored map[string]string
 	if json.Unmarshal(c, &stored) != nil || len(stored) != 1 || len(stored["sha384"]) != 96 || strings.Contains(string(c), tok) {
 		t.Fatalf("stored token credential: %s", c)
