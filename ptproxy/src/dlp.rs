@@ -201,24 +201,26 @@ pub fn prepare(rules: &[&DlpRule], headers: &HeaderMap) -> Prepared {
                 .any(|c| !c.trim().is_empty() && !c.trim().eq_ignore_ascii_case("identity"))
         })
     });
-    if !cfg!(feature = "dlp") {
-        return match block {
+    #[cfg(not(feature = "dlp"))]
+    {
+        let _ = encoded; // no engine: no body is scanned, encoded or not
+        match block {
             Some(_) => Prepared::Refuse(
                 "dlp:unavailable".into(),
                 DlpState::refused("dlp:unavailable", false, true),
             ),
             None => Prepared::Unscanned(DlpState::unscanned(false, true)),
-        };
-    }
-    if encoded {
-        // compressed bodies are not decoded: a block rule cannot vouch for them
-        return match block {
-            Some(r) => Prepared::Refuse(r.to_string(), DlpState::refused(r, true, false)),
-            None => Prepared::Unscanned(DlpState::unscanned(true, false)),
-        };
+        }
     }
     #[cfg(feature = "dlp")]
     {
+        if encoded {
+            // compressed bodies are not decoded: a block rule cannot vouch for them
+            return match block {
+                Some(r) => Prepared::Refuse(r.to_string(), DlpState::refused(r, true, false)),
+                None => Prepared::Unscanned(DlpState::unscanned(true, false)),
+            };
+        }
         let urlencoded = headers
             .get(http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -235,8 +237,6 @@ pub fn prepare(rules: &[&DlpRule], headers: &HeaderMap) -> Prepared {
             Arc::new(DlpState::default()),
         )
     }
-    #[cfg(not(feature = "dlp"))]
-    unreachable!("handled above")
 }
 
 #[cfg(feature = "dlp")]
