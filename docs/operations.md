@@ -12,6 +12,17 @@ Everything that runs on the lab host lives in `lab/`; the dev machine only syncs
 
 Build outputs (`target/`, Go `bin/`) are neither sent nor deleted. Times are preserved, so the two clocks must agree.
 
+## CI
+
+```sh
+./ci.sh          # static checks (gofmt, go vet, rustfmt, clippy, zig fmt), then every offline test
+./ci.sh lint     # only the static checks (each repo's lint.sh); ./ci.sh test: only the tests
+```
+
+Runs in the build jail on the working trees of this repo and `../nbtls`, uncommitted changes included, in its own
+copy (`/root/ci`): a deploy from `/root/src` is not affected, and nothing is installed or restarted. Warnings are
+errors. Every part runs even when one fails; the full logs are in the jail's `/var/log/portti-ci/`.
+
 ## Deploy
 
 ```sh

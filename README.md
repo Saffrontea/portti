@@ -23,6 +23,7 @@ See [docs/architecture.md](docs/architecture.md) for how the parts fit together.
 | `tests/` | live tests, run from the dev machine against the lab |
 | `docs/` | how it works |
 | `notes/` | TODO, verification and measurement records |
+| `ci.sh`, `lint.sh` | static checks and tests in the lab's build jail; the static checks alone, anywhere |
 | `sync-src.sh`, `dev-env.sh` | dev side: sync sources to the lab's build jail |
 
 ## Requirements
