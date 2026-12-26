@@ -5,10 +5,12 @@
 # host's ~/bin and is not sent) and nbtls nbtls-rs nbtls-quinn (the nbtls repo at $NBTLS_DIR, default
 # ../nbtls, to /root/nbtls; ptproxy's path dependencies are ../../nbtls/...).
 # rsync --delete: files removed here disappear there too. Build outputs (target,
-# Go bin/ and appsrv, Zig caches, a lockfile made there) are excluded: neither sent nor deleted.
-# Times are preserved, so cargo's mtime check needs the two clocks to agree:
-# a skew is refused (lab host behind: everything rebuilds every time; ahead: edits
-# look older than the build and are silently skipped).
+# Go bin/ and appsrv, Zig caches, lockfiles made there) are excluded: neither sent nor deleted.
+# Compared by content, and a changed file gets the time it arrives there, not the one it
+# has here: cargo rebuilds what is newer than its last build, and an edit made here while
+# that build ran would look older and be silently skipped. Arrival times come from the lab
+# host's clock, which falls behind when the VM is suspended (an edit would then look older
+# than an earlier build): a skew is refused.
 set -eu
 B=/usr/local/jails/containers/build/root
 cd "$(dirname "$0")"
@@ -38,13 +40,15 @@ if [ ${skew#-} -gt 5 ]; then
 	exit 1
 fi
 
-# shellcheck disable=SC2086
-rsync -aR --no-implied-dirs --delete $opts \
-	--exclude target --exclude /client/cli/bin --exclude /ptctl/bin --exclude /lab/host --exclude /lab/jails/dc/appsrv/appsrv \
-	--rsync-path="$LAB_SUDO rsync" $src "$LAB_HOST:$B/src/"
+if [ -n "$src" ]; then
+	# shellcheck disable=SC2086
+	rsync -rlpcR --no-implied-dirs --delete $opts \
+		--exclude target --exclude /client/cli/bin --exclude /ptctl/bin --exclude /lab/host --exclude /lab/jails/dc/appsrv/appsrv \
+		--rsync-path="$LAB_SUDO rsync" $src "$LAB_HOST:$B/src/"
+fi
 if [ -n "$nb" ]; then
 	# shellcheck disable=SC2086
-	(cd "$NBTLS_DIR" && rsync -aR --no-implied-dirs --delete $opts \
-		--exclude target --exclude /nbtls/.zig-cache --exclude /nbtls/zig-out --exclude /nbtls-quinn/Cargo.lock \
+	(cd "$NBTLS_DIR" && rsync -rlpcR --no-implied-dirs --delete $opts \
+		--exclude target --exclude /nbtls/.zig-cache --exclude /nbtls/zig-out --exclude /nbtls-quinn/Cargo.lock --exclude /nbtls/oracle/Cargo.lock \
 		--rsync-path="$LAB_SUDO rsync" $nb "$LAB_HOST:$B/nbtls/")
 fi

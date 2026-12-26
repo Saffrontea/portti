@@ -10,7 +10,8 @@ Everything that runs on the lab host lives in `lab/`; the dev machine only syncs
 ./sync-src.sh ptproxy    # only some trees: client catdb ptctl ptproxy ptlog lab nbtls nbtls-rs nbtls-quinn
 ```
 
-Build outputs (`target/`, Go `bin/`) are neither sent nor deleted. Times are preserved, so the two clocks must agree.
+Build outputs (`target/`, Go `bin/`) are neither sent nor deleted. Files are compared by content, and a
+changed one gets its arrival time, so cargo never takes an edit for already built.
 
 ## CI
 
